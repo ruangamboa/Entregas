@@ -99,6 +99,7 @@ function defaultDB() {
     motoristas: [],
     categoriasFinanceiras: [],
     lancamentos: [],
+    valoresEmCentavos: true, // base nova, nada pra converter
   };
 }
 
@@ -110,6 +111,27 @@ function migrarTipos() {
   if (DB.categoriasFinanceiras) {
     DB.categoriasFinanceiras.forEach(c => { if (c.tipo === 'saida') c.tipo = 'despesa'; });
   }
+}
+
+// converte, uma única vez, todos os valores em dinheiro (que estavam em reais
+// com ponto flutuante) para centavos inteiros. Roda só se a base ainda não
+// tiver sido convertida (flag DB.valoresEmCentavos).
+function migrarParaCentavos() {
+  if (DB.valoresEmCentavos) return false;
+  const agora = Date.now();
+  const paraCent = (v) => Math.round((Number(v) || 0) * 100);
+  DB.clientes.forEach(c => { if (c.valorPadrao) c.valorPadrao = paraCent(c.valorPadrao); });
+  DB.entregas.forEach(e => {
+    let tocou = false;
+    if (e.valorUnitario) { e.valorUnitario = paraCent(e.valorUnitario); tocou = true; }
+    if (Array.isArray(e.parcelas)) {
+      e.parcelas.forEach(p => { if (p.valor) { p.valor = paraCent(p.valor); tocou = true; } });
+    }
+    if (tocou) e.updatedAt = agora; // garante que a versão em centavos seja repassada pra nuvem
+  });
+  (DB.lancamentos || []).forEach(l => { if (l.valor) { l.valor = paraCent(l.valor); l.updatedAt = agora; } });
+  DB.valoresEmCentavos = true;
+  return true;
 }
 
 function loadDB() {
@@ -125,6 +147,7 @@ function loadDB() {
       if (!DB.categoriasFinanceiras) DB.categoriasFinanceiras = [];
       if (!DB.lancamentos) DB.lancamentos = [];
       migrarTipos();
+      if (migrarParaCentavos()) saveDB();
       return;
     }
   } catch (e) {
@@ -375,6 +398,7 @@ async function pushParaNuvem() {
         clientesJson: JSON.stringify(DB.clientes),
         feriadosJson: JSON.stringify(DB.feriados),
         motoristasJson: JSON.stringify(DB.motoristas),
+        valoresEmCentavos: !!DB.valoresEmCentavos,
         updatedAt: now,
       }, { merge: true });
       await ref.collection('financeiroConfig').doc('categorias').set({
@@ -434,9 +458,15 @@ async function sincronizar(silencioso) {
     const ref = firebase.firestore().collection('sincronizacoes').doc(WORKSPACE_ID);
     const snap = await ref.get();
     const cloudData = snap.exists ? snap.data() : null;
+    const cloudJaCentavos = !!(cloudData && cloudData.valoresEmCentavos);
+    const paraCent = (v) => Math.round((Number(v) || 0) * 100);
 
     if (cloudData) {
-      if (cloudData.clientesJson) DB.clientes = JSON.parse(cloudData.clientesJson);
+      if (cloudData.clientesJson) {
+        const clientesNuvem = JSON.parse(cloudData.clientesJson);
+        if (!cloudJaCentavos) clientesNuvem.forEach(c => { if (c.valorPadrao) c.valorPadrao = paraCent(c.valorPadrao); });
+        DB.clientes = clientesNuvem;
+      }
       if (cloudData.feriadosJson) DB.feriados = JSON.parse(cloudData.feriadosJson);
       if (cloudData.motoristasJson) DB.motoristas = JSON.parse(cloudData.motoristasJson);
     }
@@ -447,16 +477,30 @@ async function sincronizar(silencioso) {
     }
 
     const entregasSnap = await ref.collection('entregas').get();
-    const daNuvem = entregasSnap.docs.map(d => d.data());
+    let daNuvem = entregasSnap.docs.map(d => d.data());
+    if (!cloudJaCentavos) {
+      daNuvem = daNuvem.map(e => {
+        if (!e.valorUnitario && !Array.isArray(e.parcelas)) return e;
+        const e2 = Object.assign({}, e);
+        if (e2.valorUnitario) e2.valorUnitario = paraCent(e2.valorUnitario);
+        if (Array.isArray(e2.parcelas)) e2.parcelas = e2.parcelas.map(p => p.valor ? Object.assign({}, p, { valor: paraCent(p.valor) }) : p);
+        return e2;
+      });
+    }
     DB.entregas = mesclarEntregasPorId(DB.entregas, daNuvem);
 
     if (podeVerResumoEFinanceiro()) {
       const lancSnap = await ref.collection('lancamentos').get();
-      const lancNuvem = lancSnap.docs.map(d => d.data());
+      let lancNuvem = lancSnap.docs.map(d => d.data());
+      if (!cloudJaCentavos) {
+        lancNuvem = lancNuvem.map(l => l.valor ? Object.assign({}, l, { valor: paraCent(l.valor) }) : l);
+      }
       DB.lancamentos = mesclarEntregasPorId(DB.lancamentos, lancNuvem);
     }
 
     migrarTipos(); // dados vindos da nuvem podem ser de antes dos tipos de cliente existirem
+    migrarParaCentavos(); // não faz nada se já estiver migrado; cobre o caso de dispositivo sem dados locais
+    DB.valoresEmCentavos = true; // a essa altura tudo em DB já está normalizado em centavos
 
     localStorage.setItem(STORAGE_KEY, JSON.stringify(DB));
     if (typeof refreshAll === 'function') refreshAll();
@@ -645,10 +689,55 @@ function fmtMesAno(s) {
   if (!d || isNaN(d.getTime())) return '—';
   return `${MESES_ABREV[d.getMonth()]}/${d.getFullYear()}`;
 }
-function fmtMoney(v) {
-  if (v === null || v === undefined || isNaN(v)) v = 0;
-  return v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+/* =========================================================
+   Dinheiro: tudo é armazenado como número inteiro de CENTAVOS
+   (evita erros de arredondamento de ponto flutuante). fmtMoney
+   e os inputs de dinheiro sempre trabalham em centavos.
+   ========================================================= */
+function fmtMoney(cents) {
+  if (cents === null || cents === undefined || isNaN(cents)) cents = 0;
+  return (Math.round(cents) / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 }
+function centsToReais(cents) {
+  return Math.round(Number(cents) || 0) / 100;
+}
+function reaisToCents(reais) {
+  return Math.round((Number(reais) || 0) * 100);
+}
+function formatarCentavos(cents) {
+  cents = Math.round(Number(cents) || 0);
+  return (cents / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+// gera o HTML de um input de dinheiro: digita só números, a vírgula e os centavos
+// aparecem sozinhos (ex: digitar "1250" mostra "12,50"). O valor real fica em centavos
+// no atributo data-cents do próprio input.
+function moneyInputHtml(idOrClass, cents, oninputExtra) {
+  const isClass = idOrClass.startsWith('.');
+  const attr = isClass ? `class="${idOrClass.slice(1)}"` : `id="${idOrClass}"`;
+  return `<input type="text" inputmode="numeric" ${attr} data-cents="${Math.round(Number(cents) || 0)}" value="${formatarCentavos(cents)}" placeholder="0,00" oninput="moneyInputOnInput(this);${oninputExtra || ''}">`;
+}
+function moneyInputOnInput(el) {
+  const digits = el.value.replace(/\D/g, '').replace(/^0+(?=\d)/, '');
+  const cents = digits ? parseInt(digits, 10) : 0;
+  el.dataset.cents = String(cents);
+  el.value = formatarCentavos(cents);
+  const posFinal = el.value.length;
+  requestAnimationFrame(() => { try { el.setSelectionRange(posFinal, posFinal); } catch (e) {} });
+}
+function getMoneyInputCents(id) {
+  const el = document.getElementById(id);
+  return el ? (Number(el.dataset.cents) || 0) : 0;
+}
+function setMoneyInputCents(id, cents) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.dataset.cents = String(Math.round(Number(cents) || 0));
+  el.value = formatarCentavos(cents);
+}
+function getMoneyInputCentsEl(el) {
+  return el ? (Number(el.dataset.cents) || 0) : 0;
+}
+
 function addDaysStr(s, n) {
   const d = parseDate(s);
   d.setDate(d.getDate() + n);
@@ -1178,7 +1267,7 @@ function openClienteDetalhe(clienteId) {
         const badgeCls = status === 'pago' ? 'green' : status === 'parcial' ? 'amber' : 'amber';
         const badgeTxt = status === 'pago' ? 'Pago' : status === 'parcial' ? 'Parcial' : 'Pendente';
         return `
-          <div class="card" onclick="closeModal(); openEntregaForm('${e.id}')" style="cursor:pointer;">
+          <div class="card" onclick="closeModal(); abrirDetalheEntrega('${e.id}')" style="cursor:pointer;">
             <div class="card-row">
               <div>
                 <div class="card-title">${fmtDateBR(e.data)}</div>
@@ -1216,7 +1305,7 @@ function renderEntregas() {
     const badgeCls = status === 'pago' ? 'green' : 'amber';
     const badgeTxt = status === 'pago' ? 'Pago' : status === 'parcial' ? 'Parcial' : 'Pendente';
     return `
-      <div class="card" onclick="openEntregaForm('${e.id}')" style="cursor:pointer;">
+      <div class="card" onclick="abrirDetalheEntrega('${e.id}')" style="cursor:pointer;">
         <div class="card-row">
           <div>
             <div class="card-title">${escapeHtml(e.cliente)}</div>
@@ -1226,6 +1315,95 @@ function renderEntregas() {
         </div>
       </div>`;
   }).join('');
+}
+
+function detalheLinha(label, valor) {
+  if (valor === null || valor === undefined || valor === '') return '';
+  return `<div style="display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid var(--line);">
+    <span style="color:var(--ink-soft);font-size:13px;">${label}</span>
+    <span style="font-weight:700;text-align:right;">${valor}</span>
+  </div>`;
+}
+
+function abrirDetalheEntrega(id) {
+  const e = DB.entregas.find(x => x.id === id);
+  if (!e) return;
+  const tipo = e.tipo;
+  const valorTotal = valorTotalEntrega(e);
+  const status = entregaStatusPagamento(e);
+  const statusTxt = status === 'pago' ? 'Pago' : status === 'parcial' ? 'Parcial' : 'Pendente';
+
+  let corpo = detalheLinha('Loja', escapeHtml(e.cliente)) +
+    detalheLinha('Data da entrega', fmtDateBR(e.data)) +
+    detalheLinha('Quantidade', `${e.quantidade} un.`) +
+    detalheLinha('Motorista', e.motorista ? escapeHtml(e.motorista) : null) +
+    detalheLinha('Observações', e.observacoes ? escapeHtml(e.observacoes) : null);
+
+  let parcelasHtml = '';
+  if (Array.isArray(e.parcelas) && e.parcelas.length > 0) {
+    corpo += detalheLinha('Valor total', fmtMoney(valorTotal)) + detalheLinha('Status', statusTxt);
+    parcelasHtml = `<div class="section-title" style="margin-top:14px;">Parcelas</div>` +
+      e.parcelas.map((p, i) => `
+        <div class="card">
+          <div class="card-row">
+            <div>
+              <div class="card-title">Parcela ${i + 1}</div>
+              <div class="card-sub">Vencimento ${fmtDateBR(p.vencimento)}${p.dataPagamento ? ' · Pago em ' + fmtDateBR(p.dataPagamento) : ' · Pendente'}</div>
+            </div>
+            <div class="card-title">${fmtMoney(p.valor)}</div>
+          </div>
+        </div>`).join('');
+  } else {
+    corpo += detalheLinha('Valor unitário', e.valorUnitario ? fmtMoney(e.valorUnitario) : null) +
+      detalheLinha('Valor total', valorTotal > 0 ? fmtMoney(valorTotal) : null) +
+      detalheLinha('Status do pagamento', statusTxt) +
+      detalheLinha('Data do pagamento', e.dataPagamento ? fmtDateBR(e.dataPagamento) : null) +
+      detalheLinha('Observações do pagamento', e.obsPagamento ? escapeHtml(e.obsPagamento) : null);
+  }
+
+  const html = `
+    <div class="modal-header">
+      <h2>${escapeHtml(e.cliente)}</h2>
+      <button class="close-x" onclick="closeModal()">✕</button>
+    </div>
+    <div class="hint" style="margin-bottom:10px;">${TIPO_LABEL[tipo]}</div>
+    ${corpo}
+    ${parcelasHtml}
+    <div class="formbtns" style="margin-top:16px;">
+      <button class="btn ghost block" onclick="closeModal()">Voltar</button>
+      <button class="btn primary block" onclick="openEntregaForm('${id}')">Editar</button>
+    </div>
+  `;
+  openModal(html);
+}
+
+function abrirDetalheLancamento(id) {
+  const l = DB.lancamentos.find(x => x.id === id);
+  if (!l) return;
+  if (l.automatico) {
+    if (l.origem && l.origem.entregaId) { abrirDetalheEntrega(l.origem.entregaId); return; }
+    toast('Esse lançamento é automático.');
+    return;
+  }
+  const corpo = detalheLinha('Nome', l.nome ? escapeHtml(l.nome) : null) +
+    detalheLinha('Tipo', l.tipoMov === 'entrada' ? 'Entrada' : 'Saída') +
+    detalheLinha('Categoria', escapeHtml(l.categoria)) +
+    detalheLinha('Data', fmtDateBR(l.data)) +
+    detalheLinha('Valor', fmtMoney(l.valor)) +
+    detalheLinha('Observações', l.observacoes ? escapeHtml(l.observacoes) : null);
+
+  const html = `
+    <div class="modal-header">
+      <h2>${l.nome ? escapeHtml(l.nome) : escapeHtml(l.categoria)}</h2>
+      <button class="close-x" onclick="closeModal()">✕</button>
+    </div>
+    ${corpo}
+    <div class="formbtns" style="margin-top:16px;">
+      <button class="btn ghost block" onclick="closeModal()">Voltar</button>
+      <button class="btn primary block" onclick="openLancamentoForm('${id}')">Editar</button>
+    </div>
+  `;
+  openModal(html);
 }
 
 function openEntregaForm(id) {
@@ -1281,7 +1459,7 @@ function openEntregaForm(id) {
     </div>
     <div class="field">
       <label>Valor unitário (por picolé)</label>
-      <input type="number" id="f-valor-unit" inputmode="decimal" step="0.01" value="${valorInicial}" placeholder="0,00">
+      ${moneyInputHtml('f-valor-unit', valorInicial)}
       <div class="hint">${editando ? '' : 'Preenchido automaticamente com o valor padrão da loja, se houver. Pode ajustar.'}</div>
     </div>
     <div class="field">
@@ -1314,9 +1492,8 @@ function atualizarPadroesLojaAuto() {
   const cliente = document.getElementById('f-cliente').value;
   const tipo = TIPO_ATUAL;
   const c = DB.clientes.find(x => x.nome === cliente && x.tipo === tipo);
-  const elValor = document.getElementById('f-valor-unit');
   const elQtd = document.getElementById('f-qtd');
-  if (elValor && c && c.valorPadrao) elValor.value = c.valorPadrao;
+  if (c && c.valorPadrao) setMoneyInputCents('f-valor-unit', c.valorPadrao);
   if (elQtd && c && c.quantidadePadrao) elQtd.value = c.quantidadePadrao;
 }
 
@@ -1326,7 +1503,7 @@ function saveEntrega(id) {
   const quantidade = Number(document.getElementById('f-qtd').value) || 0;
   const motorista = document.getElementById('f-motorista').value || null;
   const observacoes = document.getElementById('f-obs').value.trim();
-  const valorUnitario = Number(document.getElementById('f-valor-unit').value) || 0;
+  const valorUnitario = getMoneyInputCents('f-valor-unit');
   const dataPagamento = document.getElementById('f-data-pagto').value || null;
   const obsPagamento = document.getElementById('f-obs-pagto').value.trim();
 
@@ -1360,15 +1537,16 @@ function getValorPadraoCliente(nome, tipo) {
   return c && c.valorPadrao ? Number(c.valorPadrao) : 0;
 }
 
-function gerarParcelasPadrao(n, valorTotal, dataBase, periodicidadeDias) {
+function gerarParcelasPadrao(n, valorTotalCents, dataBase, periodicidadeDias) {
   n = Math.max(1, Math.round(n) || 1);
   const periodo = Math.max(1, Math.round(periodicidadeDias) || 30);
-  const valorParcela = Math.round((valorTotal / n) * 100) / 100;
+  valorTotalCents = Math.round(Number(valorTotalCents) || 0);
+  const valorParcela = Math.floor(valorTotalCents / n);
   const parcelas = [];
   for (let i = 0; i < n; i++) {
     parcelas.push({
       id: uid('p'),
-      valor: i === n - 1 ? Math.round((valorTotal - valorParcela * (n - 1)) * 100) / 100 : valorParcela,
+      valor: i === n - 1 ? (valorTotalCents - valorParcela * (n - 1)) : valorParcela,
       vencimento: addDaysStr(dataBase, periodo * (i + 1)),
       dataPagamento: null,
     });
@@ -1382,7 +1560,7 @@ function parcelaRowHtml(p, idx) {
       <div class="row2">
         <div class="field" style="margin-bottom:6px;">
           <label>Parcela ${idx + 1} — valor</label>
-          <input type="number" step="0.01" class="f-parcela-valor" value="${p.valor}">
+          ${moneyInputHtml('.f-parcela-valor', p.valor)}
         </div>
         <div class="field" style="margin-bottom:6px;">
           <label>Vencimento</label>
@@ -1401,7 +1579,7 @@ function renderParcelasContainer(parcelas) {
 }
 
 function recalcularParcelas() {
-  const valorTotal = Number(document.getElementById('f-valor-total').value) || 0;
+  const valorTotal = getMoneyInputCents('f-valor-total');
   const n = Number(document.getElementById('f-num-parcelas').value) || 1;
   const periodicidade = Number(document.getElementById('f-periodicidade').value) || 30;
   const dataBase = document.getElementById('f-data').value || todayStr();
@@ -1414,8 +1592,8 @@ function atualizarValorTotalAutoComum() {
   if (!el || el.dataset.editadoManual === '1') return;
   const cliente = document.getElementById('f-cliente').value;
   const qtd = Number(document.getElementById('f-qtd').value) || 0;
-  const valorPadrao = getValorPadraoCliente(cliente, 'comum');
-  el.value = valorPadrao ? Math.round(qtd * valorPadrao * 100) / 100 : el.value;
+  const valorPadrao = getValorPadraoCliente(cliente, 'comum'); // já em centavos
+  if (valorPadrao) setMoneyInputCents('f-valor-total', qtd * valorPadrao);
 }
 
 function atualizarPadroesComumAuto() {
@@ -1429,7 +1607,7 @@ function atualizarPadroesComumAuto() {
 function coletarParcelasDoForm() {
   return Array.from(document.querySelectorAll('[data-parcela-row]')).map(row => ({
     id: row.dataset.parcelaId,
-    valor: Number(row.querySelector('.f-parcela-valor').value) || 0,
+    valor: getMoneyInputCentsEl(row.querySelector('.f-parcela-valor')),
     vencimento: row.querySelector('.f-parcela-vencimento').value || null,
     dataPagamento: row.querySelector('.f-parcela-pagamento').value || null,
   }));
@@ -1474,7 +1652,7 @@ function openEntregaFormComum(e, tipo, options) {
     <div class="row2">
       <div class="field">
         <label>Valor total da entrega</label>
-        <input type="number" id="f-valor-total" step="0.01" value="${editando ? valorTotalEntrega(e) : ''}" placeholder="0,00" oninput="this.dataset.editadoManual='1'">
+        ${moneyInputHtml('f-valor-total', editando ? valorTotalEntrega(e) : 0, ` this.dataset.editadoManual='1';`)}
       </div>
       <div class="field">
         <label>Nº de parcelas</label>
@@ -1771,7 +1949,7 @@ function abrirHistoricoPagos() {
     : pagos.map(e => {
         const dataPag = dataPagamentoEfetiva(e);
         return `
-        <div class="card" onclick="closeModal(); openEntregaForm('${e.id}')" style="cursor:pointer;">
+        <div class="card" onclick="closeModal(); abrirDetalheEntrega('${e.id}')" style="cursor:pointer;">
           <div class="card-row">
             <div>
               <div class="card-title">${escapeHtml(e.cliente)}</div>
@@ -2081,7 +2259,7 @@ function openClienteForm(id) {
     </div>
     <div class="field">
       <label>Valor padrão do picolé para essa loja</label>
-      <input type="number" id="f-valor-padrao" step="0.01" value="${c && c.valorPadrao ? c.valorPadrao : ''}" placeholder="0,00">
+      ${moneyInputHtml('f-valor-padrao', c ? c.valorPadrao : 0)}
       <div class="hint">Opcional. Preenche automaticamente o valor unitário ao lançar uma nova entrega.</div>
     </div>
     <div class="field">
@@ -2110,7 +2288,7 @@ function saveCliente(id) {
   const endereco = document.getElementById('f-endereco').value.trim();
   const contato = document.getElementById('f-contato').value.trim();
   const intervaloPadrao = Number(document.getElementById('f-intervalo').value) || 7;
-  const valorPadrao = Number(document.getElementById('f-valor-padrao').value) || 0;
+  const valorPadrao = getMoneyInputCents('f-valor-padrao');
   const quantidadePadrao = Number(document.getElementById('f-qtd-padrao').value) || 0;
   const ativo = document.getElementById('f-ativo').value === 'true';
 
@@ -2562,7 +2740,7 @@ function openLancamentoForm(id) {
       </div>
       <div class="field">
         <label>Valor</label>
-        <input type="number" id="f-lanc-valor" step="0.01" value="${l ? l.valor : ''}" placeholder="0,00">
+        ${moneyInputHtml('f-lanc-valor', l ? l.valor : 0)}
       </div>
     </div>
     <div class="field">
@@ -2631,7 +2809,7 @@ function saveLancamento(id) {
   const categoria = document.getElementById('f-lanc-categoria').value;
   const nome = document.getElementById('f-lanc-nome').value.trim();
   const data = document.getElementById('f-lanc-data').value;
-  const valor = Number(document.getElementById('f-lanc-valor').value) || 0;
+  const valor = getMoneyInputCents('f-lanc-valor');
   const observacoes = document.getElementById('f-lanc-obs').value.trim();
 
   if (!data || !categoria || categoria === CATEGORIA_NOVA_SENTINEL || valor <= 0) {
@@ -2690,7 +2868,7 @@ function renderFinLancamentos() {
   }
 
   el.innerHTML = kpis + `<div class="hint" style="margin-bottom:8px;">Mostrando os 60 lançamentos mais recentes. Para ver por período, use o Relatório.</div>` + lista.map(l => `
-    <div class="card" ${l.automatico ? '' : `onclick="openLancamentoForm('${l.id}')" style="cursor:pointer;"`}>
+    <div class="card" onclick="abrirDetalheLancamento('${l.id}')" style="cursor:pointer;">
       <div class="card-row">
         <div>
           <div class="card-title">${l.nome ? escapeHtml(l.nome) : escapeHtml(l.categoria)}</div>
@@ -2839,7 +3017,7 @@ function renderFinRelatorioResultado() {
 
   if (FIN_RELATORIO_MODO === 'detalhado') {
     const linhas = doPeriodo.slice().sort((a, b) => (a.data < b.data ? 1 : a.data > b.data ? -1 : 0)).map(l => `
-      <div class="card">
+      <div class="card" onclick="abrirDetalheLancamento('${l.id}')" style="cursor:pointer;">
         <div class="card-row">
           <div>
             <div class="card-title">${l.nome ? escapeHtml(l.nome) : escapeHtml(l.categoria)}</div>
@@ -2879,24 +3057,16 @@ function abrirDetalheCategoriaLancamentos(categoria, lista) {
   const ordenada = lista.slice().sort((a, b) => (a.data < b.data ? 1 : a.data > b.data ? -1 : 0));
   const total = ordenada.reduce((s, l) => s + l.valor, 0);
 
-  const linha = (l) => {
-    let onclick = '';
-    if (l.automatico) {
-      if (l.origem && l.origem.entregaId) onclick = `onclick="closeModal(); openEntregaForm('${l.origem.entregaId}')" style="cursor:pointer;"`;
-    } else {
-      onclick = `onclick="closeModal(); openLancamentoForm('${l.id}')" style="cursor:pointer;"`;
-    }
-    return `
-      <div class="card" ${onclick}>
+  const linha = (l) => `
+      <div class="card" onclick="closeModal(); abrirDetalheLancamento('${l.id}')" style="cursor:pointer;">
         <div class="card-row">
           <div>
             <div class="card-title">${l.nome ? escapeHtml(l.nome) : escapeHtml(l.categoria)}</div>
-            <div class="card-sub">${fmtDateBR(l.data)}${l.automatico ? ' · automático (edite pela entrega)' : ''}</div>
+            <div class="card-sub">${fmtDateBR(l.data)}${l.automatico ? ' · automático' : ''}</div>
           </div>
           <div class="card-title" style="color:${l.tipoMov === 'entrada' ? 'var(--teal-700)' : 'var(--red-ink)'};">${fmtMoney(l.valor)}</div>
         </div>
       </div>`;
-  };
 
   const html = `
     <div class="modal-header">
@@ -3087,7 +3257,7 @@ function triggerImport() {
 
 async function fazerBackupDeSeguranca() {
   const timestamp = Date.now();
-  const snapshot = { clientes: DB.clientes, feriados: DB.feriados, entregas: DB.entregas, motoristas: DB.motoristas, categoriasFinanceiras: DB.categoriasFinanceiras, lancamentos: DB.lancamentos, criadoEm: timestamp };
+  const snapshot = { clientes: DB.clientes, feriados: DB.feriados, entregas: DB.entregas, motoristas: DB.motoristas, categoriasFinanceiras: DB.categoriasFinanceiras, lancamentos: DB.lancamentos, valoresEmCentavos: !!DB.valoresEmCentavos, criadoEm: timestamp };
   try {
     localStorage.setItem('picole_backup_pre_import', JSON.stringify(snapshot));
   } catch (e) {
@@ -3162,7 +3332,7 @@ function confirmarRestaurarBackupLocal() {
 
   // salva o estado atual antes de sobrescrever, pra sempre dar pra voltar atrás
   try {
-    const snapshotAtual = { clientes: DB.clientes, feriados: DB.feriados, entregas: DB.entregas, motoristas: DB.motoristas, categoriasFinanceiras: DB.categoriasFinanceiras, lancamentos: DB.lancamentos, criadoEm: Date.now() };
+    const snapshotAtual = { clientes: DB.clientes, feriados: DB.feriados, entregas: DB.entregas, motoristas: DB.motoristas, categoriasFinanceiras: DB.categoriasFinanceiras, lancamentos: DB.lancamentos, valoresEmCentavos: !!DB.valoresEmCentavos, criadoEm: Date.now() };
     localStorage.setItem('picole_backup_antes_de_restaurar', JSON.stringify(snapshotAtual));
   } catch (e) {
     console.error('backup de segurança antes de restaurar falhou', e);
@@ -3174,7 +3344,9 @@ function confirmarRestaurarBackupLocal() {
   DB.motoristas = snapshot.motoristas || [];
   DB.categoriasFinanceiras = snapshot.categoriasFinanceiras || [];
   DB.lancamentos = snapshot.lancamentos || [];
+  DB.valoresEmCentavos = !!snapshot.valoresEmCentavos;
   migrarTipos();
+  migrarParaCentavos();
   saveDB();
   closeModal();
   refreshAll();
@@ -3195,7 +3367,9 @@ function desfazerRestauracao() {
   DB.motoristas = snapshot.motoristas || [];
   DB.categoriasFinanceiras = snapshot.categoriasFinanceiras || [];
   DB.lancamentos = snapshot.lancamentos || [];
+  DB.valoresEmCentavos = !!snapshot.valoresEmCentavos;
   migrarTipos();
+  migrarParaCentavos();
   saveDB();
   refreshAll();
   toast('Restauração desfeita.');
@@ -3264,7 +3438,7 @@ function importarWorkbook(wb) {
         endereco: String(r['Endereço'] || r['Endereco'] || ''),
         contato: String(r['Contato'] || ''),
         intervaloPadrao: Number(r['Intervalo Padrao Dias']) || 7,
-        valorPadrao: Number(r['Valor Padrao'] || r['Valor Padrão']) || 0,
+        valorPadrao: reaisToCents(r['Valor Padrao'] || r['Valor Padrão']),
         quantidadePadrao: Number(r['Quantidade Padrao'] || r['Quantidade Padrão']) || 0,
         ativo,
       });
@@ -3292,7 +3466,7 @@ function importarWorkbook(wb) {
       if (!parcelasPorEntrega.has(idEntrega)) parcelasPorEntrega.set(idEntrega, []);
       parcelasPorEntrega.get(idEntrega).push({
         id: uid('p'),
-        valor: Number(r['Valor Parcela']) || 0,
+        valor: reaisToCents(r['Valor Parcela']),
         vencimento,
         dataPagamento: excelDateToKey(r['Data Pagamento']),
       });
@@ -3316,12 +3490,12 @@ function importarWorkbook(wb) {
         updatedAt: Date.now(), deletado: false,
       };
       if (tipo === 'comum') {
-        const parcelas = parcelasPorEntrega.get(id) || gerarParcelasPadrao(1, Number(r['Valor Total']) || 0, dataKey, 30);
+        const parcelas = parcelasPorEntrega.get(id) || gerarParcelasPadrao(1, reaisToCents(r['Valor Total']), dataKey, 30);
         novo.entregas.push({ ...base, parcelas });
       } else {
         novo.entregas.push({
           ...base,
-          valorUnitario: Number(r['Valor Unitario'] || r['Valor Unitário']) || 0,
+          valorUnitario: reaisToCents(r['Valor Unitario'] || r['Valor Unitário']),
           dataPagamento: excelDateToKey(r['Data Pagamento']),
           obsPagamento: String(r['Observações de Pagamento'] || r['Observacoes de Pagamento'] || ''),
         });
@@ -3385,7 +3559,7 @@ async function exportarPlanilha() {
     'Endereço': c.endereco || '',
     'Contato': c.contato || '',
     'Intervalo Padrao Dias': c.intervaloPadrao,
-    'Valor Padrao': c.valorPadrao || '',
+    'Valor Padrao': c.valorPadrao ? centsToReais(c.valorPadrao) : '',
     'Quantidade Padrao': c.quantidadePadrao || '',
     'Ativo': c.ativo === false ? 'Não' : 'Sim',
   }));
@@ -3412,8 +3586,8 @@ async function exportarPlanilha() {
     'Quantidade': e.quantidade,
     'Motorista': e.motorista || '',
     'Observações': e.observacoes || '',
-    'Valor Unitario': e.tipo === 'comum' ? '' : (e.valorUnitario || 0),
-    'Valor Total': valorTotalEntrega(e),
+    'Valor Unitario': e.tipo === 'comum' ? '' : centsToReais(e.valorUnitario || 0),
+    'Valor Total': centsToReais(valorTotalEntrega(e)),
     'Data Pagamento': e.tipo === 'comum' ? '' : (e.dataPagamento ? fmtDateBR(e.dataPagamento) : ''),
     'Observações de Pagamento': e.tipo === 'comum' ? '' : (e.obsPagamento || ''),
   }));
@@ -3426,7 +3600,7 @@ async function exportarPlanilha() {
         'ID Entrega': e.id,
         'Cliente': e.cliente,
         'Data Entrega': fmtDateBR(e.data),
-        'Valor Parcela': p.valor || 0,
+        'Valor Parcela': centsToReais(p.valor || 0),
         'Vencimento': p.vencimento ? fmtDateBR(p.vencimento) : '',
         'Data Pagamento': p.dataPagamento ? fmtDateBR(p.dataPagamento) : '',
       });
@@ -3451,7 +3625,7 @@ async function exportarPlanilha() {
     'Categoria': l.categoria,
     'Nome': l.nome || '',
     'Data': fmtDateBR(l.data),
-    'Valor': l.valor,
+    'Valor': centsToReais(l.valor),
     'Automático': l.automatico ? 'Sim' : 'Não',
     'Observações': l.observacoes || '',
   }));
@@ -3487,8 +3661,8 @@ async function exportarPlanilha() {
   }
 
   const pend = getPendencias();
-  const pagRows = [{ 'Loja': 'TOTAL PENDENTE', 'Data da Entrega': '', 'Valor a Receber': getTotalPendente() }];
-  pend.forEach(p => pagRows.push({ 'Loja': p.cliente, 'Data da Entrega': fmtDateBR(p.data), 'Valor a Receber': p.valor }));
+  const pagRows = [{ 'Loja': 'TOTAL PENDENTE', 'Data da Entrega': '', 'Valor a Receber': centsToReais(getTotalPendente()) }];
+  pend.forEach(p => pagRows.push({ 'Loja': p.cliente, 'Data da Entrega': fmtDateBR(p.data), 'Valor a Receber': centsToReais(p.valor) }));
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(pagRows), 'Pagamentos');
 
   XLSX.writeFile(wb, `Entregas_Picoles_${todayStr()}.xlsx`);
