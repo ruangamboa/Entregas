@@ -1189,6 +1189,8 @@ function atualizarVisibilidadePermissoes() {
   if (itemRestaurar) itemRestaurar.style.display = podeImportar() ? '' : 'none';
   const itemDesfazer = document.getElementById('item-desfazer-restauracao');
   if (itemDesfazer) itemDesfazer.style.display = podeImportar() ? '' : 'none';
+  const itemAuditoria = document.getElementById('item-auditoria-valores');
+  if (itemAuditoria) itemAuditoria.style.display = podeGerenciar() ? '' : 'none';
   const itemFinCategorias = document.getElementById('item-fin-categorias');
   if (itemFinCategorias) itemFinCategorias.style.display = podeGerenciar() ? '' : 'none';
   atualizarTabbarPorArea();
@@ -3211,6 +3213,75 @@ function encontrarEntregasDuplicadas() {
   return duplicadas;
 }
 
+/* ---- Revisão de valores (corrige registros que ficaram x100 por engano) ---- */
+let AUDITORIA_LINHAS = [];
+function abrirAuditoriaValores() {
+  if (!podeGerenciar()) { toast('Só administradores e gerentes podem revisar valores.'); return; }
+  AUDITORIA_LINHAS = [];
+  DB.clientes.forEach(c => {
+    if (c.valorPadrao) AUDITORIA_LINHAS.push({ label: `Loja "${c.nome}" — valor padrão`, valor: c.valorPadrao, ref: { tabela: 'cliente', id: c.id } });
+  });
+  DB.entregas.filter(e => !e.deletado).forEach(e => {
+    if (e.valorUnitario) AUDITORIA_LINHAS.push({ label: `Entrega ${e.cliente} (${fmtDateBR(e.data)}) — valor unitário`, valor: e.valorUnitario, ref: { tabela: 'entregaUnit', id: e.id } });
+    (e.parcelas || []).forEach((p, i) => {
+      if (p.valor) AUDITORIA_LINHAS.push({ label: `Entrega ${e.cliente} (${fmtDateBR(e.data)}) — parcela ${i + 1}`, valor: p.valor, ref: { tabela: 'parcela', entregaId: e.id, parcelaId: p.id } });
+    });
+  });
+  DB.lancamentos.filter(l => !l.deletado).forEach(l => {
+    if (l.valor) AUDITORIA_LINHAS.push({ label: `${l.nome || l.categoria} (${fmtDateBR(l.data)})`, valor: l.valor, ref: { tabela: 'lancamento', id: l.id } });
+  });
+  AUDITORIA_LINHAS.sort((a, b) => b.valor - a.valor);
+  renderAuditoriaValores();
+}
+
+function renderAuditoriaValores() {
+  const top = AUDITORIA_LINHAS.slice(0, 50);
+  const html = `
+    <div class="modal-header">
+      <h2>Revisar valores</h2>
+      <button class="close-x" onclick="closeModal()">✕</button>
+    </div>
+    <div class="hint" style="margin-bottom:12px;">Os 50 maiores valores em dinheiro cadastrados no app, do maior pro menor. Se algum estiver 100x maior do que deveria (ex: R$ 1.250,00 no lugar de R$ 12,50), toque em "÷100" pra corrigir. Não mexa nos que já estiverem certos.</div>
+    ${top.length === 0 ? emptyState('💰', 'Nada cadastrado ainda', '') : top.map((l, i) => `
+      <div class="card">
+        <div class="card-row">
+          <div><div class="card-title">${escapeHtml(l.label)}</div></div>
+          <div style="text-align:right;">
+            <div class="card-title">${fmtMoney(l.valor)}</div>
+            <button class="btn ghost small" style="margin-top:6px;" onclick="corrigirValorAuditoria(${i})">÷100</button>
+          </div>
+        </div>
+      </div>`).join('')}
+  `;
+  openModal(html);
+}
+
+function corrigirValorAuditoria(idx) {
+  const item = AUDITORIA_LINHAS[idx];
+  if (!item) return;
+  const corrigido = Math.round(item.valor / 100);
+  if (!confirm(`Dividir "${item.label}" por 100?\n\nDe ${fmtMoney(item.valor)} para ${fmtMoney(corrigido)}.`)) return;
+  const r = item.ref;
+  if (r.tabela === 'cliente') {
+    const c = DB.clientes.find(x => x.id === r.id);
+    if (c) c.valorPadrao = corrigido;
+  } else if (r.tabela === 'entregaUnit') {
+    const e = DB.entregas.find(x => x.id === r.id);
+    if (e) { e.valorUnitario = corrigido; e.updatedAt = Date.now(); }
+  } else if (r.tabela === 'parcela') {
+    const e = DB.entregas.find(x => x.id === r.entregaId);
+    const p = e && (e.parcelas || []).find(x => x.id === r.parcelaId);
+    if (p) { p.valor = corrigido; e.updatedAt = Date.now(); }
+  } else if (r.tabela === 'lancamento') {
+    const l = DB.lancamentos.find(x => x.id === r.id);
+    if (l) { l.valor = corrigido; l.updatedAt = Date.now(); }
+  }
+  saveDB();
+  refreshAll();
+  abrirAuditoriaValores();
+  toast('Valor corrigido.');
+}
+
 function verificarDuplicadas() {
   const dups = encontrarEntregasDuplicadas();
   if (dups.length === 0) {
@@ -3531,7 +3602,7 @@ function importarWorkbook(wb) {
     motoristas: motoristasFinal,
     categoriasFinanceiras: DB.categoriasFinanceiras || [],
     lancamentos: DB.lancamentos || [],
-    valoresEmCentavos: DB.valoresEmCentavos !== false,
+    valoresEmCentavos: !!DB.valoresEmCentavos,
   };
   migrarTipos();
   migrarParaCentavos(); // não faz nada se já migrado; garante consistência
