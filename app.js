@@ -99,7 +99,6 @@ function defaultDB() {
     motoristas: [],
     categoriasFinanceiras: [],
     lancamentos: [],
-    valoresEmCentavos: true, // base nova, nada pra converter
   };
 }
 
@@ -107,31 +106,6 @@ function migrarTipos() {
   // dados antigos (antes dos tipos de cliente) viram "personalizada"
   DB.clientes.forEach(c => { if (!c.tipo || !TIPOS_CLIENTE.includes(c.tipo)) c.tipo = 'personalizada'; });
   DB.entregas.forEach(e => { if (!e.tipo || !TIPOS_CLIENTE.includes(e.tipo)) e.tipo = 'personalizada'; });
-  // corrige categorias financeiras salvas com tipo "saida" em vez de "despesa" (bug da criação rápida)
-  if (DB.categoriasFinanceiras) {
-    DB.categoriasFinanceiras.forEach(c => { if (c.tipo === 'saida') c.tipo = 'despesa'; });
-  }
-}
-
-// converte, uma única vez, todos os valores em dinheiro (que estavam em reais
-// com ponto flutuante) para centavos inteiros. Roda só se a base ainda não
-// tiver sido convertida (flag DB.valoresEmCentavos).
-function migrarParaCentavos() {
-  if (DB.valoresEmCentavos) return false;
-  const agora = Date.now();
-  const paraCent = (v) => Math.round((Number(v) || 0) * 100);
-  DB.clientes.forEach(c => { if (c.valorPadrao) c.valorPadrao = paraCent(c.valorPadrao); });
-  DB.entregas.forEach(e => {
-    let tocou = false;
-    if (e.valorUnitario) { e.valorUnitario = paraCent(e.valorUnitario); tocou = true; }
-    if (Array.isArray(e.parcelas)) {
-      e.parcelas.forEach(p => { if (p.valor) { p.valor = paraCent(p.valor); tocou = true; } });
-    }
-    if (tocou) e.updatedAt = agora; // garante que a versão em centavos seja repassada pra nuvem
-  });
-  (DB.lancamentos || []).forEach(l => { if (l.valor) { l.valor = paraCent(l.valor); l.updatedAt = agora; } });
-  DB.valoresEmCentavos = true;
-  return true;
 }
 
 function loadDB() {
@@ -147,7 +121,6 @@ function loadDB() {
       if (!DB.categoriasFinanceiras) DB.categoriasFinanceiras = [];
       if (!DB.lancamentos) DB.lancamentos = [];
       migrarTipos();
-      if (migrarParaCentavos()) saveDB();
       return;
     }
   } catch (e) {
@@ -406,7 +379,6 @@ async function pushParaNuvem() {
       if (clientesJson !== ULTIMO_PUSH_CLIENTES || feriadosJson !== ULTIMO_PUSH_FERIADOS || motoristasJson !== ULTIMO_PUSH_MOTORISTAS) {
         await ref.set({
           clientesJson, feriadosJson, motoristasJson,
-          valoresEmCentavos: !!DB.valoresEmCentavos,
           updatedAt: now,
         }, { merge: true });
         ULTIMO_PUSH_CLIENTES = clientesJson;
@@ -471,8 +443,6 @@ async function sincronizar(silencioso) {
     const ref = firebase.firestore().collection('sincronizacoes').doc(WORKSPACE_ID);
     const snap = await ref.get();
     const cloudData = snap.exists ? snap.data() : null;
-    const cloudJaCentavos = !!(cloudData && cloudData.valoresEmCentavos);
-    const paraCent = (v) => Math.round((Number(v) || 0) * 100);
     // sincronização incremental: só busca entregas/lançamentos alterados desde a última vez
     // que este aparelho leu cada coleção (evita reler tudo de novo a cada sincronização e
     // estourar a cota gratuita do Firestore conforme o histórico cresce). Marcadores separados
@@ -483,12 +453,9 @@ async function sincronizar(silencioso) {
 
     if (cloudData) {
       if (cloudData.clientesJson) {
-        const clientesNuvem = JSON.parse(cloudData.clientesJson);
-        if (!cloudJaCentavos) clientesNuvem.forEach(c => { if (c.valorPadrao) c.valorPadrao = paraCent(c.valorPadrao); });
-        DB.clientes = clientesNuvem;
-        // se a nuvem já estava em centavos, o conteúdo pulado é idêntico ao que reenviaríamos —
-        // guarda como "já enviado" pra pushParaNuvem não regravar a mesma coisa à toa
-        if (cloudJaCentavos) ULTIMO_PUSH_CLIENTES = cloudData.clientesJson;
+        DB.clientes = JSON.parse(cloudData.clientesJson);
+        // o que acabou de vir da nuvem é idêntico ao que reenviaríamos — evita regravar à toa
+        ULTIMO_PUSH_CLIENTES = cloudData.clientesJson;
       }
       if (cloudData.feriadosJson) { DB.feriados = JSON.parse(cloudData.feriadosJson); ULTIMO_PUSH_FERIADOS = cloudData.feriadosJson; }
       if (cloudData.motoristasJson) { DB.motoristas = JSON.parse(cloudData.motoristasJson); ULTIMO_PUSH_MOTORISTAS = cloudData.motoristasJson; }
@@ -500,32 +467,16 @@ async function sincronizar(silencioso) {
     }
 
     const entregasSnap = await ref.collection('entregas').where('updatedAt', '>', lastPullEntregas).get();
-    let daNuvem = entregasSnap.docs.map(d => d.data());
-    if (!cloudJaCentavos) {
-      daNuvem = daNuvem.map(e => {
-        if (!e.valorUnitario && !Array.isArray(e.parcelas)) return e;
-        const e2 = Object.assign({}, e);
-        if (e2.valorUnitario) e2.valorUnitario = paraCent(e2.valorUnitario);
-        if (Array.isArray(e2.parcelas)) e2.parcelas = e2.parcelas.map(p => p.valor ? Object.assign({}, p, { valor: paraCent(p.valor) }) : p);
-        return e2;
-      });
-    }
-    DB.entregas = mesclarEntregasPorId(DB.entregas, daNuvem);
+    DB.entregas = mesclarEntregasPorId(DB.entregas, entregasSnap.docs.map(d => d.data()));
     localStorage.setItem('picole_last_pull_entregas_at', String(agoraPull));
 
     if (podeVerResumoEFinanceiro()) {
       const lancSnap = await ref.collection('lancamentos').where('updatedAt', '>', lastPullLancamentos).get();
-      let lancNuvem = lancSnap.docs.map(d => d.data());
-      if (!cloudJaCentavos) {
-        lancNuvem = lancNuvem.map(l => l.valor ? Object.assign({}, l, { valor: paraCent(l.valor) }) : l);
-      }
-      DB.lancamentos = mesclarEntregasPorId(DB.lancamentos, lancNuvem);
+      DB.lancamentos = mesclarEntregasPorId(DB.lancamentos, lancSnap.docs.map(d => d.data()));
       localStorage.setItem('picole_last_pull_lancamentos_at', String(agoraPull));
     }
 
     migrarTipos(); // dados vindos da nuvem podem ser de antes dos tipos de cliente existirem
-    migrarParaCentavos(); // não faz nada se já estiver migrado; cobre o caso de dispositivo sem dados locais
-    DB.valoresEmCentavos = true; // a essa altura tudo em DB já está normalizado em centavos
 
     localStorage.setItem(STORAGE_KEY, JSON.stringify(DB));
     if (typeof refreshAll === 'function') refreshAll();
@@ -3353,7 +3304,7 @@ function triggerImport() {
 
 async function fazerBackupDeSeguranca() {
   const timestamp = Date.now();
-  const snapshot = { clientes: DB.clientes, feriados: DB.feriados, entregas: DB.entregas, motoristas: DB.motoristas, categoriasFinanceiras: DB.categoriasFinanceiras, lancamentos: DB.lancamentos, valoresEmCentavos: !!DB.valoresEmCentavos, criadoEm: timestamp };
+  const snapshot = { clientes: DB.clientes, feriados: DB.feriados, entregas: DB.entregas, motoristas: DB.motoristas, categoriasFinanceiras: DB.categoriasFinanceiras, lancamentos: DB.lancamentos, criadoEm: timestamp };
   try {
     localStorage.setItem('picole_backup_pre_import', JSON.stringify(snapshot));
   } catch (e) {
@@ -3435,7 +3386,7 @@ function confirmarRestaurarBackupLocal() {
 
   // salva o estado atual antes de sobrescrever, pra sempre dar pra voltar atrás
   try {
-    const snapshotAtual = { clientes: DB.clientes, feriados: DB.feriados, entregas: DB.entregas, motoristas: DB.motoristas, categoriasFinanceiras: DB.categoriasFinanceiras, lancamentos: DB.lancamentos, valoresEmCentavos: !!DB.valoresEmCentavos, criadoEm: Date.now() };
+    const snapshotAtual = { clientes: DB.clientes, feriados: DB.feriados, entregas: DB.entregas, motoristas: DB.motoristas, categoriasFinanceiras: DB.categoriasFinanceiras, lancamentos: DB.lancamentos, criadoEm: Date.now() };
     localStorage.setItem('picole_backup_antes_de_restaurar', JSON.stringify(snapshotAtual));
   } catch (e) {
     console.error('backup de segurança antes de restaurar falhou', e);
@@ -3447,9 +3398,7 @@ function confirmarRestaurarBackupLocal() {
   DB.motoristas = snapshot.motoristas || [];
   DB.categoriasFinanceiras = snapshot.categoriasFinanceiras || [];
   DB.lancamentos = snapshot.lancamentos || [];
-  DB.valoresEmCentavos = !!snapshot.valoresEmCentavos;
   migrarTipos();
-  migrarParaCentavos();
   resetarMarcadoresDeSincronizacao();
   saveDB();
   closeModal();
@@ -3471,9 +3420,7 @@ function desfazerRestauracao() {
   DB.motoristas = snapshot.motoristas || [];
   DB.categoriasFinanceiras = snapshot.categoriasFinanceiras || [];
   DB.lancamentos = snapshot.lancamentos || [];
-  DB.valoresEmCentavos = !!snapshot.valoresEmCentavos;
   migrarTipos();
-  migrarParaCentavos();
   resetarMarcadoresDeSincronizacao();
   saveDB();
   refreshAll();
@@ -3678,10 +3625,8 @@ function importarWorkbook(wb) {
     motoristas: motoristasFinal,
     categoriasFinanceiras: DB.categoriasFinanceiras || [],
     lancamentos: DB.lancamentos || [],
-    valoresEmCentavos: !!DB.valoresEmCentavos,
   };
   migrarTipos();
-  migrarParaCentavos(); // não faz nada se já migrado; garante consistência
   resetarMarcadoresDeSincronizacao();
   saveDB();
   refreshAll();
