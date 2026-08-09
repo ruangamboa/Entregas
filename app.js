@@ -184,6 +184,10 @@ let MEU_PAPEL = null;   // 'admin' | 'colaborador' | 'convidado' | null
 let firebaseReady = null;
 let pushTimer = null;
 let lastCloudPushAt = 0;
+let ULTIMO_PUSH_CLIENTES = null;
+let ULTIMO_PUSH_FERIADOS = null;
+let ULTIMO_PUSH_MOTORISTAS = null;
+let ULTIMO_PUSH_CATEGORIAS = null;
 
 function ensureFirebase() {
   if (firebaseReady) return firebaseReady;
@@ -394,17 +398,26 @@ async function pushParaNuvem() {
     const ref = firebase.firestore().collection('sincronizacoes').doc(WORKSPACE_ID);
 
     if (podeGerenciar()) {
-      await ref.set({
-        clientesJson: JSON.stringify(DB.clientes),
-        feriadosJson: JSON.stringify(DB.feriados),
-        motoristasJson: JSON.stringify(DB.motoristas),
-        valoresEmCentavos: !!DB.valoresEmCentavos,
-        updatedAt: now,
-      }, { merge: true });
-      await ref.collection('financeiroConfig').doc('categorias').set({
-        json: JSON.stringify(DB.categoriasFinanceiras),
-        updatedAt: now,
-      });
+      // só reescreve esses "blobs" se algo neles realmente mudou desde o último envio —
+      // evita gravar o mesmo conteúdo repetidas vezes a cada pequena edição de entrega
+      const clientesJson = JSON.stringify(DB.clientes);
+      const feriadosJson = JSON.stringify(DB.feriados);
+      const motoristasJson = JSON.stringify(DB.motoristas);
+      if (clientesJson !== ULTIMO_PUSH_CLIENTES || feriadosJson !== ULTIMO_PUSH_FERIADOS || motoristasJson !== ULTIMO_PUSH_MOTORISTAS) {
+        await ref.set({
+          clientesJson, feriadosJson, motoristasJson,
+          valoresEmCentavos: !!DB.valoresEmCentavos,
+          updatedAt: now,
+        }, { merge: true });
+        ULTIMO_PUSH_CLIENTES = clientesJson;
+        ULTIMO_PUSH_FERIADOS = feriadosJson;
+        ULTIMO_PUSH_MOTORISTAS = motoristasJson;
+      }
+      const categoriasJson = JSON.stringify(DB.categoriasFinanceiras);
+      if (categoriasJson !== ULTIMO_PUSH_CATEGORIAS) {
+        await ref.collection('financeiroConfig').doc('categorias').set({ json: categoriasJson, updatedAt: now });
+        ULTIMO_PUSH_CATEGORIAS = categoriasJson;
+      }
     }
 
     if (podeEditarEntregas()) {
@@ -460,23 +473,33 @@ async function sincronizar(silencioso) {
     const cloudData = snap.exists ? snap.data() : null;
     const cloudJaCentavos = !!(cloudData && cloudData.valoresEmCentavos);
     const paraCent = (v) => Math.round((Number(v) || 0) * 100);
+    // sincronização incremental: só busca entregas/lançamentos alterados desde a última vez
+    // que este aparelho leu cada coleção (evita reler tudo de novo a cada sincronização e
+    // estourar a cota gratuita do Firestore conforme o histórico cresce). Marcadores separados
+    // por coleção porque o acesso a "lancamentos" depende do papel (admin/gerente).
+    const lastPullEntregas = Number(localStorage.getItem('picole_last_pull_entregas_at')) || 0;
+    const lastPullLancamentos = Number(localStorage.getItem('picole_last_pull_lancamentos_at')) || 0;
+    const agoraPull = Date.now();
 
     if (cloudData) {
       if (cloudData.clientesJson) {
         const clientesNuvem = JSON.parse(cloudData.clientesJson);
         if (!cloudJaCentavos) clientesNuvem.forEach(c => { if (c.valorPadrao) c.valorPadrao = paraCent(c.valorPadrao); });
         DB.clientes = clientesNuvem;
+        // se a nuvem já estava em centavos, o conteúdo pulado é idêntico ao que reenviaríamos —
+        // guarda como "já enviado" pra pushParaNuvem não regravar a mesma coisa à toa
+        if (cloudJaCentavos) ULTIMO_PUSH_CLIENTES = cloudData.clientesJson;
       }
-      if (cloudData.feriadosJson) DB.feriados = JSON.parse(cloudData.feriadosJson);
-      if (cloudData.motoristasJson) DB.motoristas = JSON.parse(cloudData.motoristasJson);
+      if (cloudData.feriadosJson) { DB.feriados = JSON.parse(cloudData.feriadosJson); ULTIMO_PUSH_FERIADOS = cloudData.feriadosJson; }
+      if (cloudData.motoristasJson) { DB.motoristas = JSON.parse(cloudData.motoristasJson); ULTIMO_PUSH_MOTORISTAS = cloudData.motoristasJson; }
     }
 
     if (podeVerResumoEFinanceiro()) {
       const catDoc = await ref.collection('financeiroConfig').doc('categorias').get();
-      if (catDoc.exists && catDoc.data().json) DB.categoriasFinanceiras = JSON.parse(catDoc.data().json);
+      if (catDoc.exists && catDoc.data().json) { DB.categoriasFinanceiras = JSON.parse(catDoc.data().json); ULTIMO_PUSH_CATEGORIAS = catDoc.data().json; }
     }
 
-    const entregasSnap = await ref.collection('entregas').get();
+    const entregasSnap = await ref.collection('entregas').where('updatedAt', '>', lastPullEntregas).get();
     let daNuvem = entregasSnap.docs.map(d => d.data());
     if (!cloudJaCentavos) {
       daNuvem = daNuvem.map(e => {
@@ -488,14 +511,16 @@ async function sincronizar(silencioso) {
       });
     }
     DB.entregas = mesclarEntregasPorId(DB.entregas, daNuvem);
+    localStorage.setItem('picole_last_pull_entregas_at', String(agoraPull));
 
     if (podeVerResumoEFinanceiro()) {
-      const lancSnap = await ref.collection('lancamentos').get();
+      const lancSnap = await ref.collection('lancamentos').where('updatedAt', '>', lastPullLancamentos).get();
       let lancNuvem = lancSnap.docs.map(d => d.data());
       if (!cloudJaCentavos) {
         lancNuvem = lancNuvem.map(l => l.valor ? Object.assign({}, l, { valor: paraCent(l.valor) }) : l);
       }
       DB.lancamentos = mesclarEntregasPorId(DB.lancamentos, lancNuvem);
+      localStorage.setItem('picole_last_pull_lancamentos_at', String(agoraPull));
     }
 
     migrarTipos(); // dados vindos da nuvem podem ser de antes dos tipos de cliente existirem
@@ -3391,6 +3416,13 @@ function restaurarBackupLocal() {
   openModal(html);
 }
 
+function resetarMarcadoresDeSincronizacao() {
+  // força a próxima sincronização a reler as coleções inteiras, em vez de só o que
+  // "mudou" — necessário depois de restaurar/importar dados por fora do fluxo normal
+  localStorage.removeItem('picole_last_pull_entregas_at');
+  localStorage.removeItem('picole_last_pull_lancamentos_at');
+}
+
 function confirmarRestaurarBackupLocal() {
   if (!podeImportar()) { toast('Só administradores podem restaurar backups.'); closeModal(); return; }
   const digitado = (document.getElementById('f-confirma-restaurar').value || '').trim().toUpperCase();
@@ -3418,6 +3450,7 @@ function confirmarRestaurarBackupLocal() {
   DB.valoresEmCentavos = !!snapshot.valoresEmCentavos;
   migrarTipos();
   migrarParaCentavos();
+  resetarMarcadoresDeSincronizacao();
   saveDB();
   closeModal();
   refreshAll();
@@ -3441,6 +3474,7 @@ function desfazerRestauracao() {
   DB.valoresEmCentavos = !!snapshot.valoresEmCentavos;
   migrarTipos();
   migrarParaCentavos();
+  resetarMarcadoresDeSincronizacao();
   saveDB();
   refreshAll();
   toast('Restauração desfeita.');
@@ -3648,6 +3682,7 @@ function importarWorkbook(wb) {
   };
   migrarTipos();
   migrarParaCentavos(); // não faz nada se já migrado; garante consistência
+  resetarMarcadoresDeSincronizacao();
   saveDB();
   refreshAll();
   showScreen('painel');
