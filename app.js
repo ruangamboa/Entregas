@@ -3590,6 +3590,48 @@ function importarWorkbook(wb) {
     });
   }
 
+  // Categorias financeiras: mescla (categorias "automáticas" de venda não entram, são recriadas sozinhas)
+  const shCategorias = wb.Sheets['Categorias Financeiras'];
+  if (shCategorias) {
+    XLSX.utils.sheet_to_json(shCategorias, { defval: '' }).forEach(r => {
+      const nome = String(r['Nome'] || '').trim();
+      const automatica = String(r['Automática'] || r['Automatica'] || '').trim().toLowerCase() === 'sim';
+      if (!nome || automatica) return;
+      const tipo = String(r['Tipo'] || '').trim().toLowerCase() === 'despesa' ? 'despesa' : 'entrada';
+      const ativoRaw = String(r['Ativa'] || '').trim().toLowerCase();
+      const ativo = !['não', 'nao', 'false', 'inativa'].includes(ativoRaw);
+      const existente = DB.categoriasFinanceiras.find(c => c.nome === nome && c.tipo === tipo);
+      if (existente) existente.ativo = ativo;
+      else DB.categoriasFinanceiras.push({ id: uid('cf'), tipo, nome, ativo });
+    });
+  }
+
+  // Lançamentos financeiros manuais: mescla por ID (os automáticos não entram — são recriados sozinhos a
+  // partir do pagamento das entregas, então importar de novo poderia deixá-los "soltos", sem ligação com a entrega)
+  const shFinanceiro = wb.Sheets['Financeiro'];
+  let lancamentosImportados = 0;
+  if (shFinanceiro) {
+    const porId = new Map(DB.lancamentos.map(l => [l.id, l]));
+    XLSX.utils.sheet_to_json(shFinanceiro, { defval: '' }).forEach(r => {
+      const automatico = String(r['Automático'] || r['Automatico'] || '').trim().toLowerCase() === 'sim';
+      if (automatico) return;
+      const dataKey = excelDateToKey(r['Data']);
+      const categoria = String(r['Categoria'] || '').trim();
+      const valor = reaisToCents(r['Valor']);
+      if (!dataKey || !categoria || valor <= 0) return;
+      const tipoRaw = String(r['Tipo'] || '').trim().toLowerCase();
+      const tipoMov = (tipoRaw === 'saída' || tipoRaw === 'saida') ? 'saida' : 'entrada';
+      const id = String(r['ID'] || '').trim() || uid('lc');
+      porId.set(id, {
+        id, tipoMov, categoria, nome: String(r['Nome'] || '').trim() || null, data: dataKey, valor,
+        observacoes: String(r['Observações'] || r['Observacoes'] || ''), automatico: false, origem: null,
+        criadoPor: AUTH_USER ? AUTH_USER.email : null, updatedAt: Date.now(), deletado: false,
+      });
+      lancamentosImportados++;
+    });
+    DB.lancamentos = Array.from(porId.values());
+  }
+
   // as lojas/entregas importadas substituem só os tipos presentes na planilha; os demais tipos são preservados
   const tiposNaPlanilha = new Set(novo.clientes.map(c => c.tipo).concat(novo.entregas.map(e => e.tipo)));
   const clientesPreservados = DB.clientes.filter(c => !tiposNaPlanilha.has(c.tipo));
@@ -3612,7 +3654,7 @@ function importarWorkbook(wb) {
   const avisoTipo = semTipoReconhecido > 0
     ? ` ⚠️ ${semTipoReconhecido} linha(s) sem coluna "Tipo" preenchida foram assumidas como Personalizadas.`
     : '';
-  toast(`Importado: ${novo.clientes.length} loja(s), ${importadas} entrega(s).${avisoTipo}`);
+  toast(`Importado: ${novo.clientes.length} loja(s), ${importadas} entrega(s), ${lancamentosImportados} lançamento(s) financeiro(s).${avisoTipo}`);
 }
 
 async function exportarPlanilha() {
