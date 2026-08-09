@@ -3387,7 +3387,7 @@ document.getElementById('file-import').addEventListener('change', async (ev) => 
     importarWorkbook(wb);
   } catch (err) {
     console.error(err);
-    toast('Não foi possível importar. Verifique sua internet e o arquivo.');
+    toast('Não foi possível importar: ' + (err && err.message ? err.message : 'verifique o arquivo.'));
   }
 });
 
@@ -3529,8 +3529,12 @@ function importarWorkbook(wb) {
     feriados: novo.feriados,
     entregas: [...novo.entregas, ...entregasPreservadas],
     motoristas: motoristasFinal,
+    categoriasFinanceiras: DB.categoriasFinanceiras || [],
+    lancamentos: DB.lancamentos || [],
+    valoresEmCentavos: DB.valoresEmCentavos !== false,
   };
   migrarTipos();
+  migrarParaCentavos(); // não faz nada se já migrado; garante consistência
   saveDB();
   refreshAll();
   showScreen('painel');
