@@ -2167,7 +2167,7 @@ async function exportarPagamentosImagem() {
 
     ctx.fillStyle = '#5C6B73';
     ctx.font = '400 14px Roboto, Arial, sans-serif';
-    ctx.fillText(`Entrega de ${fmtDateBR(p.data)}${p.qtdParciais > 0 ? ` · ${p.quantidade} un. (inclui ${p.qtdParciais} de parciais)` : ''}`, PAD, y + 48);
+    ctx.fillText(`Entrega de ${fmtDateBR(p.data)} · ${p.quantidade} un.`, PAD, y + 48);
 
     ctx.fillStyle = '#E5502F';
     ctx.font = '700 20px Roboto, Arial, sans-serif';
