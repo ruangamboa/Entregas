@@ -772,6 +772,71 @@ function entregasDoCliente(nome, tipo) {
     .sort((a, b) => (a.data < b.data ? 1 : a.data > b.data ? -1 : 0)); // desc
 }
 
+/* ---------------- Entregas parciais (sem pagamento) ----------------
+   Uma entrega marcada como parcial (e.parcial === true) não entra na lista de
+   pagamentos. A quantidade dela é somada à próxima entrega normal da mesma loja
+   (mesmo tipo) e só então é cobrada. Nada disso é gravado: é calculado na hora
+   a partir da ordem cronológica das entregas, então editar datas/quantidades
+   mantém tudo coerente. Na mesma data, as parciais contam antes das normais. */
+function entregaEhParcial(e) { return !!e && e.parcial === true; }
+
+function cmpEntregasCronologico(a, b) {
+  if (a.data !== b.data) return a.data < b.data ? -1 : 1;
+  const pa = entregaEhParcial(a) ? 0 : 1, pb = entregaEhParcial(b) ? 0 : 1;
+  if (pa !== pb) return pa - pb;
+  return String(a.id).localeCompare(String(b.id));
+}
+
+let _PARCIAIS_CACHE = { ref: null, sig: '', map: null };
+function mapaParciaisAbsorvidas() {
+  const arr = DB.entregas;
+  let max = 0;
+  for (const e of arr) { const u = e.updatedAt || 0; if (u > max) max = u; }
+  const sig = arr.length + '|' + max;
+  if (_PARCIAIS_CACHE.ref === arr && _PARCIAIS_CACHE.sig === sig) return _PARCIAIS_CACHE.map;
+  const grupos = new Map();
+  arr.forEach(e => {
+    if (e.deletado) return;
+    const k = e.tipo + '|' + e.cliente;
+    if (!grupos.has(k)) grupos.set(k, []);
+    grupos.get(k).push(e);
+  });
+  const map = new Map(); // id da entrega normal -> [parciais absorvidas]
+  grupos.forEach(lista => {
+    lista.sort(cmpEntregasCronologico);
+    let acum = [];
+    lista.forEach(x => {
+      if (entregaEhParcial(x)) acum.push(x);
+      else { if (acum.length > 0) map.set(x.id, acum); acum = []; }
+    });
+  });
+  _PARCIAIS_CACHE = { ref: arr, sig, map };
+  return map;
+}
+function parciaisAbsorvidasPor(e) {
+  if (!e || entregaEhParcial(e)) return [];
+  return mapaParciaisAbsorvidas().get(e.id) || [];
+}
+function somaQtd(lista) { return lista.reduce((s, x) => s + (Number(x.quantidade) || 0), 0); }
+// quantidade usada para cobrança: a da própria entrega + parciais anteriores ainda não cobradas
+function quantidadePagavel(e) {
+  return (Number(e.quantidade) || 0) + somaQtd(parciaisAbsorvidasPor(e));
+}
+// para formulários (entrega ainda não salva ou sendo editada): parciais que seriam somadas
+function parciaisPendentesAte(cliente, tipo, data, ignorarId) {
+  if (!cliente || !data) return [];
+  const lista = DB.entregas
+    .filter(x => !x.deletado && x.tipo === tipo && x.cliente === cliente && x.id !== ignorarId && x.data <= data)
+    .sort(cmpEntregasCronologico);
+  let acum = [];
+  lista.forEach(x => { if (entregaEhParcial(x)) acum.push(x); else acum = []; });
+  return acum;
+}
+function parciaisAbsorvidas_ehVazio(lista) { return !lista || lista.length === 0; }
+function parciaisResumoTxt(lista) {
+  return lista.map(x => `${x.quantidade} un. em ${fmtDateBR(x.data)}`).join(', ');
+}
+
 function calcPainelCliente(cliente) {
   const hset = holidaySet();
   const lista = entregasDoCliente(cliente.nome, cliente.tipo).slice(0, 5);
@@ -830,15 +895,17 @@ function calcPainelCliente(cliente) {
 
 /* ---------------- Pagamentos pendentes ---------------- */
 function valorTotalEntrega(e) {
+  if (entregaEhParcial(e)) return 0; // entrega parcial não tem cobrança própria
   if (Array.isArray(e.parcelas) && e.parcelas.length > 0) {
     return e.parcelas.reduce((s, p) => s + (Number(p.valor) || 0), 0);
   }
-  const q = Number(e.quantidade) || 0;
+  const q = quantidadePagavel(e);
   const vu = Number(e.valorUnitario) || 0;
   return q * vu;
 }
 function entregaStatusPagamento(e) {
-  // 'pago' | 'parcial' | 'pendente'
+  // 'pago' | 'parcial' | 'pendente' | 'sem_pagamento' (entrega parcial, cobrada na próxima)
+  if (entregaEhParcial(e)) return 'sem_pagamento';
   if (Array.isArray(e.parcelas) && e.parcelas.length > 0) {
     const pagas = e.parcelas.filter(p => !!p.dataPagamento).length;
     if (pagas === 0) return 'pendente';
@@ -849,8 +916,11 @@ function entregaStatusPagamento(e) {
 }
 function getPendencias(tipo) {
   return entregasAtivas(tipo)
-    .filter(e => !e.dataPagamento && valorTotalEntrega(e) > 0)
-    .map(e => ({ id: e.id, cliente: e.cliente, data: e.data, valor: valorTotalEntrega(e) }))
+    .filter(e => !entregaEhParcial(e) && !e.dataPagamento && valorTotalEntrega(e) > 0)
+    .map(e => {
+      const parciais = parciaisAbsorvidasPor(e);
+      return { id: e.id, cliente: e.cliente, data: e.data, valor: valorTotalEntrega(e), quantidade: quantidadePagavel(e), qtdParciais: somaQtd(parciais) };
+    })
     .sort((a, b) => (a.data < b.data ? -1 : a.data > b.data ? 1 : 0));
 }
 function getTotalPendente(tipo) {
@@ -1280,14 +1350,16 @@ function renderEntregas() {
   el.innerHTML = tipoSelectorHtml() + lista.map(e => {
     const valorTotal = valorTotalEntrega(e);
     const status = entregaStatusPagamento(e);
-    const badgeCls = status === 'pago' ? 'green' : 'amber';
-    const badgeTxt = status === 'pago' ? 'Pago' : status === 'parcial' ? 'Parcial' : 'Pendente';
+    const ehParcial = status === 'sem_pagamento';
+    const badgeCls = ehParcial ? 'grey' : status === 'pago' ? 'green' : 'amber';
+    const badgeTxt = ehParcial ? 'Entrega parcial' : status === 'pago' ? 'Pago' : status === 'parcial' ? 'Parcial' : 'Pendente';
+    const absorv = somaQtd(parciaisAbsorvidasPor(e));
     return `
       <div class="card" onclick="abrirDetalheEntrega('${e.id}')" style="cursor:pointer;">
         <div class="card-row">
           <div>
             <div class="card-title">${escapeHtml(e.cliente)}</div>
-            <div class="card-sub">${fmtDateBR(e.data)} · ${e.quantidade} un. ${valorTotal > 0 ? '· ' + fmtMoney(valorTotal) : ''}${e.motorista ? ' · 🚐 ' + escapeHtml(e.motorista) : ''}</div>
+            <div class="card-sub">${fmtDateBR(e.data)} · ${e.quantidade} un. ${valorTotal > 0 ? '· ' + fmtMoney(valorTotal) : ''}${absorv > 0 ? ' · +' + absorv + ' de parciais' : ''}${e.motorista ? ' · 🚐 ' + escapeHtml(e.motorista) : ''}</div>
           </div>
           <span class="badge ${badgeCls}">${badgeTxt}</span>
         </div>
@@ -1309,16 +1381,24 @@ function abrirDetalheEntrega(id) {
   const tipo = e.tipo;
   const valorTotal = valorTotalEntrega(e);
   const status = entregaStatusPagamento(e);
-  const statusTxt = status === 'pago' ? 'Pago' : status === 'parcial' ? 'Parcial' : 'Pendente';
+  const statusTxt = status === 'sem_pagamento' ? 'Sem pagamento (entrega parcial)' : status === 'pago' ? 'Pago' : status === 'parcial' ? 'Parcial' : 'Pendente';
+  const parciaisAbs = parciaisAbsorvidasPor(e);
 
   let corpo = detalheLinha('Loja', escapeHtml(e.cliente)) +
     detalheLinha('Data da entrega', fmtDateBR(e.data)) +
     detalheLinha('Quantidade', `${e.quantidade} un.`) +
+    (parciaisAbsorvidas_ehVazio(parciaisAbs) ? '' :
+      detalheLinha('Parciais anteriores somadas', escapeHtml(parciaisResumoTxt(parciaisAbs))) +
+      detalheLinha('Quantidade para pagamento', `${quantidadePagavel(e)} un.`)) +
     detalheLinha('Motorista', e.motorista ? escapeHtml(e.motorista) : null) +
     detalheLinha('Observações', e.observacoes ? escapeHtml(e.observacoes) : null);
 
   let parcelasHtml = '';
-  if (Array.isArray(e.parcelas) && e.parcelas.length > 0) {
+  if (entregaEhParcial(e)) {
+    corpo += detalheLinha('Status do pagamento', statusTxt);
+    const prox = DB.entregas.find(x => !x.deletado && !entregaEhParcial(x) && parciaisAbsorvidasPor(x).some(p => p.id === e.id));
+    corpo += detalheLinha('Será cobrada junto com', prox ? `entrega de ${fmtDateBR(prox.data)}` : 'a próxima entrega (ainda não lançada)');
+  } else if (Array.isArray(e.parcelas) && e.parcelas.length > 0) {
     corpo += detalheLinha('Valor total', fmtMoney(valorTotal)) + detalheLinha('Status', statusTxt);
     parcelasHtml = `<div class="section-title" style="margin-top:14px;">Parcelas</div>` +
       e.parcelas.map((p, i) => `
@@ -1404,7 +1484,10 @@ function openEntregaForm(id) {
     return;
   }
 
-  const valorInicial = editando ? e.valorUnitario : (ativos[0] ? (ativos[0].valorPadrao || '') : '');
+  const lojaPadrao = editando ? ativos.find(c => c.nome === e.cliente) : ativos[0];
+  const valorInicial = editando
+    ? (e.valorUnitario || (entregaEhParcial(e) && lojaPadrao ? (lojaPadrao.valorPadrao || '') : e.valorUnitario))
+    : (ativos[0] ? (ativos[0].valorPadrao || '') : '');
   const qtdInicial = editando ? e.quantidade : (ativos[0] ? (ativos[0].quantidadePadrao || '') : '');
 
   const html = `
@@ -1415,16 +1498,16 @@ function openEntregaForm(id) {
     <div class="hint" style="margin-bottom:10px;">${TIPO_LABEL[tipo]}</div>
     <div class="field">
       <label>Loja</label>
-      <select id="f-cliente" ${editando ? '' : 'onchange="atualizarPadroesLojaAuto()"'}>${options}</select>
+      <select id="f-cliente" onchange="${editando ? '' : 'atualizarPadroesLojaAuto();'}atualizarAvisoParciaisSomadas()">${options}</select>
     </div>
     <div class="row2">
       <div class="field">
         <label>Data da entrega</label>
-        <input type="date" id="f-data" value="${e ? e.data : todayStr()}">
+        <input type="date" id="f-data" value="${e ? e.data : todayStr()}" onchange="atualizarAvisoParciaisSomadas()">
       </div>
       <div class="field">
         <label>Quantidade</label>
-        <input type="number" id="f-qtd" inputmode="numeric" value="${qtdInicial}" placeholder="0">
+        <input type="number" id="f-qtd" inputmode="numeric" value="${qtdInicial}" placeholder="0" oninput="atualizarAvisoParciaisSomadas()">
       </div>
     </div>
     <div class="field">
@@ -1435,19 +1518,22 @@ function openEntregaForm(id) {
       <label>Observações da entrega</label>
       <textarea id="f-obs" placeholder="Opcional">${e ? escapeHtml(e.observacoes || '') : ''}</textarea>
     </div>
-    <div class="field">
-      <label>Valor unitário (por picolé)</label>
-      ${moneyInputHtml('f-valor-unit', valorInicial)}
-      <div class="hint">${editando ? '' : 'Preenchido automaticamente com o valor padrão da loja, se houver. Pode ajustar.'}</div>
-    </div>
-    <div class="field">
-      <label>Data do pagamento</label>
-      <input type="date" id="f-data-pagto" value="${e && e.dataPagamento ? e.dataPagamento : ''}">
-      <div class="hint">Em branco = pendente. Preenchida = pago.</div>
-    </div>
-    <div class="field">
-      <label>Observações do pagamento</label>
-      <textarea id="f-obs-pagto" placeholder="Opcional">${e ? escapeHtml(e.obsPagamento || '') : ''}</textarea>
+    ${parcialCheckboxHtml(e)}
+    <div id="bloco-pagamento" style="${e && entregaEhParcial(e) ? 'display:none;' : ''}">
+      <div class="field">
+        <label>Valor unitário (por picolé)</label>
+        ${moneyInputHtml('f-valor-unit', valorInicial)}
+        <div class="hint">${editando ? '' : 'Preenchido automaticamente com o valor padrão da loja, se houver. Pode ajustar.'}</div>
+      </div>
+      <div class="field">
+        <label>Data do pagamento</label>
+        <input type="date" id="f-data-pagto" value="${e && e.dataPagamento ? e.dataPagamento : ''}">
+        <div class="hint">Em branco = pendente. Preenchida = pago.</div>
+      </div>
+      <div class="field">
+        <label>Observações do pagamento</label>
+        <textarea id="f-obs-pagto" placeholder="Opcional">${e ? escapeHtml(e.obsPagamento || '') : ''}</textarea>
+      </div>
     </div>
     <div class="formbtns">
       <button class="btn ghost block" onclick="closeModal()">Cancelar</button>
@@ -1456,6 +1542,62 @@ function openEntregaForm(id) {
     ${editando ? `<button class="danger-link" onclick="deleteEntrega('${id}')">Excluir esta entrega</button>` : ''}
   `;
   openModal(html);
+  iniciarAvisoParciais(tipo, editando ? id : null);
+}
+
+function iniciarAvisoParciais(tipo, ignorarId) {
+  const aviso = document.getElementById('aviso-parciais-somadas');
+  if (!aviso) return;
+  aviso.dataset.tipo = tipo;
+  aviso.dataset.ignorarId = ignorarId || '';
+  atualizarAvisoParciaisSomadas();
+}
+
+/* Caixa "entrega parcial" (compartilhada pelos dois formulários de entrega) */
+function parcialCheckboxHtml(e) {
+  const marcada = entregaEhParcial(e);
+  return `
+    <div class="field" style="background:var(--grey-bg);border-radius:12px;padding:10px 12px;">
+      <label style="display:flex;align-items:center;gap:10px;margin:0;cursor:pointer;color:var(--ink);">
+        <input type="checkbox" id="f-parcial" ${marcada ? 'checked' : ''} onchange="onParcialChange()" style="width:20px;height:20px;flex:none;padding:0;">
+        <span>Entrega parcial sem pagamento</span>
+      </label>
+      <div class="hint" style="margin-top:6px;">Não entra na lista de pagamentos. A quantidade é somada à próxima entrega desta loja e cobrada junto com ela.</div>
+    </div>
+    <div id="aviso-parciais-somadas" class="hint" style="margin-bottom:14px;"></div>`;
+}
+
+// mostra/esconde o bloco de pagamento e avisa quanto de parcial será somado
+function onParcialChange() {
+  const chk = document.getElementById('f-parcial');
+  if (!chk) return;
+  const ehParcial = chk.checked;
+  const bloco = document.getElementById('bloco-pagamento');
+  if (bloco) bloco.style.display = ehParcial ? 'none' : '';
+  atualizarAvisoParciaisSomadas();
+  if (document.getElementById('f-valor-total')) {
+    // formulário de Entrega Comum: ao desmarcar, recalcula o total e gera as parcelas se estiverem zeradas
+    atualizarValorTotalAutoComum();
+    if (!ehParcial) {
+      const zeradas = Array.from(document.querySelectorAll('.f-parcela-valor')).every(el => getMoneyInputCentsEl(el) === 0);
+      if (zeradas) recalcularParcelas();
+    }
+  }
+}
+
+function atualizarAvisoParciaisSomadas() {
+  const aviso = document.getElementById('aviso-parciais-somadas');
+  const chk = document.getElementById('f-parcial');
+  if (!aviso || !chk) return;
+  if (chk.checked) { aviso.innerHTML = ''; return; }
+  const cliente = document.getElementById('f-cliente').value;
+  const data = document.getElementById('f-data').value;
+  const ignorarId = aviso.dataset.ignorarId || null;
+  const tipo = aviso.dataset.tipo;
+  const lista = parciaisPendentesAte(cliente, tipo, data, ignorarId);
+  if (lista.length === 0) { aviso.innerHTML = ''; return; }
+  const qtdForm = Number(document.getElementById('f-qtd').value) || 0;
+  aviso.innerHTML = `➕ Esta entrega será cobrada junto com ${somaQtd(lista)} un. de entregas parciais anteriores (${escapeHtml(parciaisResumoTxt(lista))}). Total para pagamento: <strong>${qtdForm + somaQtd(lista)} un.</strong>`;
 }
 
 function motoristaOptionsHtml(selecionado) {
@@ -1481,9 +1623,11 @@ function saveEntrega(id) {
   const quantidade = Number(document.getElementById('f-qtd').value) || 0;
   const motorista = document.getElementById('f-motorista').value || null;
   const observacoes = document.getElementById('f-obs').value.trim();
-  const valorUnitario = getMoneyInputCents('f-valor-unit');
-  const dataPagamento = document.getElementById('f-data-pagto').value || null;
-  const obsPagamento = document.getElementById('f-obs-pagto').value.trim();
+  const parcial = document.getElementById('f-parcial').checked === true;
+  // entrega parcial não tem valor nem pagamento próprios (é cobrada na próxima entrega)
+  const valorUnitario = parcial ? 0 : getMoneyInputCents('f-valor-unit');
+  const dataPagamento = parcial ? null : (document.getElementById('f-data-pagto').value || null);
+  const obsPagamento = parcial ? '' : document.getElementById('f-obs-pagto').value.trim();
 
   if (!data || !cliente || quantidade <= 0) {
     toast('Preencha loja, data e uma quantidade maior que zero.');
@@ -1496,10 +1640,10 @@ function saveEntrega(id) {
       return;
     }
     const e = DB.entregas.find(x => x.id === id);
-    Object.assign(e, { cliente, data, quantidade, motorista, observacoes, valorUnitario, dataPagamento, obsPagamento, updatedAt: Date.now() });
+    Object.assign(e, { cliente, data, quantidade, motorista, observacoes, valorUnitario, dataPagamento, obsPagamento, parcial, updatedAt: Date.now() });
     entregaSalva = e;
   } else {
-    entregaSalva = { id: uid('e'), tipo: TIPO_ATUAL, cliente, data, quantidade, motorista, observacoes, valorUnitario, dataPagamento, obsPagamento, updatedAt: Date.now(), deletado: false };
+    entregaSalva = { id: uid('e'), tipo: TIPO_ATUAL, cliente, data, quantidade, motorista, observacoes, valorUnitario, dataPagamento, obsPagamento, parcial, updatedAt: Date.now(), deletado: false };
     DB.entregas.push(entregaSalva);
   }
   sincronizarLancamentoAutoEntrega(entregaSalva);
@@ -1569,7 +1713,14 @@ function atualizarValorTotalAutoComum() {
   const el = document.getElementById('f-valor-total');
   if (!el || el.dataset.editadoManual === '1') return;
   const cliente = document.getElementById('f-cliente').value;
-  const qtd = Number(document.getElementById('f-qtd').value) || 0;
+  let qtd = Number(document.getElementById('f-qtd').value) || 0;
+  const chkParcial = document.getElementById('f-parcial');
+  if (!(chkParcial && chkParcial.checked)) {
+    // soma as entregas parciais anteriores, que são cobradas junto com esta
+    const aviso = document.getElementById('aviso-parciais-somadas');
+    const data = document.getElementById('f-data').value;
+    qtd += somaQtd(parciaisPendentesAte(cliente, 'comum', data, aviso ? (aviso.dataset.ignorarId || null) : null));
+  }
   const valorPadrao = getValorPadraoCliente(cliente, 'comum'); // já em centavos
   if (valorPadrao) setMoneyInputCents('f-valor-total', qtd * valorPadrao);
 }
@@ -1606,16 +1757,16 @@ function openEntregaFormComum(e, tipo, options) {
     <div class="hint" style="margin-bottom:10px;">${TIPO_LABEL[tipo]}</div>
     <div class="field">
       <label>Loja</label>
-      <select id="f-cliente" ${editando ? '' : 'onchange="atualizarPadroesComumAuto()"'}>${options}</select>
+      <select id="f-cliente" onchange="${editando ? '' : 'atualizarPadroesComumAuto();'}atualizarAvisoParciaisSomadas()">${options}</select>
     </div>
     <div class="row2">
       <div class="field">
         <label>Data da entrega</label>
-        <input type="date" id="f-data" value="${editando ? e.data : todayStr()}">
+        <input type="date" id="f-data" value="${editando ? e.data : todayStr()}" onchange="atualizarAvisoParciaisSomadas();atualizarValorTotalAutoComum()">
       </div>
       <div class="field">
         <label>Quantidade</label>
-        <input type="number" id="f-qtd" inputmode="numeric" value="${editando ? e.quantidade : ''}" placeholder="0" ${editando ? '' : 'oninput="atualizarValorTotalAutoComum()"'}>
+        <input type="number" id="f-qtd" inputmode="numeric" value="${editando ? e.quantidade : ''}" placeholder="0" oninput="${editando ? '' : 'atualizarValorTotalAutoComum();'}atualizarAvisoParciaisSomadas()">
       </div>
     </div>
     <div class="field">
@@ -1626,6 +1777,8 @@ function openEntregaFormComum(e, tipo, options) {
       <label>Observações da entrega</label>
       <textarea id="f-obs" placeholder="Opcional">${editando ? escapeHtml(e.observacoes || '') : ''}</textarea>
     </div>
+    ${parcialCheckboxHtml(e)}
+    <div id="bloco-pagamento" style="${editando && entregaEhParcial(e) ? 'display:none;' : ''}">
     <div class="section-title" style="margin-top:6px;">Pagamento parcelado</div>
     <div class="row2">
       <div class="field">
@@ -1645,6 +1798,7 @@ function openEntregaFormComum(e, tipo, options) {
     <button type="button" class="btn ghost block" style="margin-bottom:10px;" onclick="recalcularParcelas()">🔁 Gerar/recalcular parcelas</button>
     <div class="hint" style="margin-bottom:8px;">Gerar recria as parcelas abaixo (divide o valor e espaça os vencimentos pela periodicidade escolhida). Depois de gerar, você pode ajustar valor, vencimento e marcar cada parcela como paga individualmente.</div>
     <div id="parcelas-container">${parcelasIniciais.map((p, i) => parcelaRowHtml(p, i)).join('')}</div>
+    </div>
     <div class="formbtns" style="margin-top:10px;">
       <button class="btn ghost block" onclick="closeModal()">Cancelar</button>
       <button class="btn primary block" onclick="saveEntregaComum(${editando ? `'${e.id}'` : 'null'})">Salvar</button>
@@ -1652,6 +1806,7 @@ function openEntregaFormComum(e, tipo, options) {
     ${editando ? `<button class="danger-link" onclick="deleteEntrega('${e.id}')">Excluir esta entrega</button>` : ''}
   `;
   openModal(html);
+  iniciarAvisoParciais(tipo, editando ? e.id : null);
 }
 
 function saveEntregaComum(id) {
@@ -1660,13 +1815,14 @@ function saveEntregaComum(id) {
   const quantidade = Number(document.getElementById('f-qtd').value) || 0;
   const motorista = document.getElementById('f-motorista').value || null;
   const observacoes = document.getElementById('f-obs').value.trim();
-  const parcelas = coletarParcelasDoForm();
+  const parcial = document.getElementById('f-parcial').checked === true;
+  const parcelas = parcial ? [] : coletarParcelasDoForm(); // parcial: sem parcelas de pagamento
 
   if (!data || !cliente || quantidade <= 0) {
     toast('Preencha loja, data e uma quantidade maior que zero.');
     return;
   }
-  if (parcelas.length === 0) {
+  if (!parcial && parcelas.length === 0) {
     toast('Gere ao menos uma parcela de pagamento.');
     return;
   }
@@ -1679,10 +1835,10 @@ function saveEntregaComum(id) {
   if (id) {
     if (!confirm('Salvar as alterações feitas nesta entrega?')) return;
     const e = DB.entregas.find(x => x.id === id);
-    Object.assign(e, { cliente, data, quantidade, motorista, observacoes, parcelas, updatedAt: Date.now() });
+    Object.assign(e, { cliente, data, quantidade, motorista, observacoes, parcelas, parcial, updatedAt: Date.now() });
     entregaSalva = e;
   } else {
-    entregaSalva = { id: uid('e'), tipo: 'comum', cliente, data, quantidade, motorista, observacoes, parcelas, updatedAt: Date.now(), deletado: false };
+    entregaSalva = { id: uid('e'), tipo: 'comum', cliente, data, quantidade, motorista, observacoes, parcelas, parcial, updatedAt: Date.now(), deletado: false };
     DB.entregas.push(entregaSalva);
   }
   sincronizarParcelasComumFinanceiro(entregaSalva);
@@ -1738,7 +1894,7 @@ function renderPagamentos() {
       <div class="card-row">
         <div>
           <div class="card-title">${escapeHtml(p.cliente)}</div>
-          <div class="card-sub">Entrega de ${fmtDateBR(p.data)}</div>
+          <div class="card-sub">Entrega de ${fmtDateBR(p.data)}${p.qtdParciais > 0 ? ` · ${p.quantidade} un. (inclui ${p.qtdParciais} de parciais)` : ''}</div>
         </div>
         <div style="text-align:right;">
           <div class="card-title" style="color:var(--coral-dark);">${fmtMoney(p.valor)}</div>
@@ -2011,7 +2167,7 @@ async function exportarPagamentosImagem() {
 
     ctx.fillStyle = '#5C6B73';
     ctx.font = '400 14px Roboto, Arial, sans-serif';
-    ctx.fillText(`Entrega de ${fmtDateBR(p.data)}`, PAD, y + 48);
+    ctx.fillText(`Entrega de ${fmtDateBR(p.data)}${p.qtdParciais > 0 ? ` · ${p.quantidade} un. (inclui ${p.qtdParciais} de parciais)` : ''}`, PAD, y + 48);
 
     ctx.fillStyle = '#E5502F';
     ctx.font = '700 20px Roboto, Arial, sans-serif';
@@ -3175,7 +3331,7 @@ function confirmarLimpeza() {
 function encontrarEntregasDuplicadas() {
   const grupos = new Map();
   entregasAtivas().forEach(e => {
-    const chave = [e.cliente, e.data, e.quantidade, e.valorUnitario || 0, e.dataPagamento || ''].join('|');
+    const chave = [e.cliente, e.data, e.quantidade, e.valorUnitario || 0, e.dataPagamento || '', entregaEhParcial(e) ? 'P' : ''].join('|');
     if (!grupos.has(chave)) grupos.set(chave, []);
     grupos.get(chave).push(e);
   });
@@ -3539,9 +3695,13 @@ function importarWorkbook(wb) {
         id, tipo, data: dataKey, cliente, quantidade,
         motorista: String(r['Motorista'] || '').trim() || null,
         observacoes: String(r['Observações'] || r['Observacoes'] || ''),
+        parcial: ['sim', 's', 'true', '1', 'x'].includes(String(r['Entrega Parcial'] || '').trim().toLowerCase()),
         updatedAt: Date.now(), deletado: false,
       };
-      if (tipo === 'comum') {
+      if (base.parcial) {
+        // entrega parcial: sem valor, sem pagamento, sem parcelas
+        novo.entregas.push({ ...base, valorUnitario: 0, dataPagamento: null, obsPagamento: '', ...(tipo === 'comum' ? { parcelas: [] } : {}) });
+      } else if (tipo === 'comum') {
         const parcelas = parcelasPorEntrega.get(id) || gerarParcelasPadrao(1, reaisToCents(r['Valor Total']), dataKey, 30);
         novo.entregas.push({ ...base, parcelas });
       } else {
@@ -3683,6 +3843,7 @@ async function exportarPlanilha() {
     'Quantidade': e.quantidade,
     'Motorista': e.motorista || '',
     'Observações': e.observacoes || '',
+    'Entrega Parcial': entregaEhParcial(e) ? 'Sim' : '',
     'Valor Unitario': e.tipo === 'comum' ? '' : centsToReais(e.valorUnitario || 0),
     'Valor Total': centsToReais(valorTotalEntrega(e)),
     'Data Pagamento': e.tipo === 'comum' ? '' : (e.dataPagamento ? fmtDateBR(e.dataPagamento) : ''),
