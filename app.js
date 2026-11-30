@@ -837,23 +837,19 @@ function parciaisResumoTxt(lista) {
   return lista.map(x => `${x.quantidade} un. em ${fmtDateBR(x.data)}`).join(', ');
 }
 
-function calcPainelCliente(cliente) {
-  const hset = holidaySet();
-  const lista = entregasDoCliente(cliente.nome, cliente.tipo).slice(0, 5);
-
-  if (lista.length === 0) {
-    return {
-      ultimaEntrega: null, ultimaQtd: null, intervaloEstimado: cliente.intervaloPadrao || 7,
-      proximaEntrega: null, diasAte: null, status: 'Sem histórico',
-    };
-  }
-
-  const datas = lista.map(e => e.data);
-  const qtds = lista.map(e => Number(e.quantidade) || 0);
+/* Estima intervalo e próxima entrega a partir de uma lista de "entradas" (mais recente primeiro):
+   { data, qtd, semIntervaloAnterior }. Se semIntervaloAnterior for true, o período entre essa
+   entrada e a anterior (mais antiga) não entra no cálculo da taxa de consumo. */
+function estimarComEntradas(entradas, cliente, hset) {
+  const datas = entradas.map(e => e.data);
+  const qtds = entradas.map(e => Number(e.qtd) || 0);
 
   const intervalos = [];
   const amostras = []; // { taxa, peso } — média ponderada pelos dias úteis de cada intervalo
+  let idxRecente = -1; // intervalo válido mais recente (pesa o dobro)
   for (let i = 0; i < datas.length - 1; i++) {
+    if (entradas[i].semIntervaloAnterior) continue; // período sem estoque: ignorado
+    if (idxRecente < 0) idxRecente = i;
     const maisRecente = datas[i];
     const maisAntiga = datas[i + 1];
     const qtdAntiga = qtds[i + 1];
@@ -862,7 +858,7 @@ function calcPainelCliente(cliente) {
     intervalos.push(intervalo);
     if (qtdAntiga > 0 && intervalo > 0) {
       const taxa = qtdAntiga / intervalo;
-      const peso = intervalo * (i === 0 ? 2 : 1); // último intervalo pesa o dobro
+      const peso = intervalo * (i === idxRecente ? 2 : 1);
       amostras.push({ taxa, peso });
     }
   }
@@ -880,9 +876,76 @@ function calcPainelCliente(cliente) {
       intervaloEstimado = cliente.intervaloPadrao || 7;
     }
   }
+  const proximaEntrega = addWorkdays(datas[0], intervaloEstimado, hset);
+  return { intervaloEstimado, proximaEntrega };
+}
 
-  const ultimaEntrega = datas[0];
-  const proximaEntrega = addWorkdays(ultimaEntrega, intervaloEstimado, hset);
+/* Previsão da próxima entrega, considerando entregas parciais:
+   - Enquanto não chega uma entrega normal depois da parcial, a parcial conta como a última entrega
+     (data e quantidade dela).
+   - Chegou entrega normal DEPOIS do fim estimado da parcial: a normal vira a última entrega (com a
+     quantidade dela) e o período entre a parcial e a normal não entra no cálculo do consumo.
+   - Chegou entrega normal ANTES do fim estimado da parcial: as duas viram uma só, com a quantidade
+     somada e a data da parcial.
+   Parciais seguidas: cada parcial que chega antes do fim estimado do bloco anterior é somada a ele,
+   que mantém a data da primeira parcial; a entrega normal também se junta a esse bloco. Se uma delas
+   chegar depois do fim estimado, começa um novo bloco (intervalo fora do cálculo). O pagamento não
+   muda: continua usando a data da entrega normal. */
+function calcPainelCliente(cliente) {
+  const hset = holidaySet();
+  const desc = entregasDoCliente(cliente.nome, cliente.tipo);
+
+  if (desc.length === 0) {
+    return {
+      ultimaEntrega: null, ultimaQtd: null, intervaloEstimado: cliente.intervaloPadrao || 7,
+      proximaEntrega: null, diasAte: null, status: 'Sem histórico',
+    };
+  }
+
+  // ordem cronológica (mais antiga primeiro); no mesmo dia a parcial vem antes da normal
+  const asc = desc.slice().reverse().sort((a, b) => {
+    if (a.data !== b.data) return a.data < b.data ? -1 : 1;
+    return (entregaEhParcial(a) ? 0 : 1) - (entregaEhParcial(b) ? 0 : 1);
+  });
+
+  const entradas = []; // cronológica
+  asc.forEach(e => {
+    const qtd = Number(e.quantidade) || 0;
+    const ult = entradas[entradas.length - 1];
+    if (entregaEhParcial(e)) {
+      if (ult && ult.parcialAberta) {
+        const fimEstimado = estimarComEntradas(entradas.slice().reverse().slice(0, 5), cliente, hset).proximaEntrega;
+        if (e.data <= fimEstimado) {
+          // parcial seguinte chegou antes do estoque da anterior acabar: junta, mantendo a data da primeira
+          ult.qtd += qtd;
+          ult.qtdParciais = (ult.qtdParciais || 1) + 1;
+        } else {
+          // estoque da parcial anterior acabou antes: começa um novo bloco, sem contar o intervalo
+          entradas.push({ data: e.data, qtd, parcialAberta: true, qtdParciais: 1, semIntervaloAnterior: true });
+        }
+        return;
+      }
+      entradas.push({ data: e.data, qtd, parcialAberta: true, qtdParciais: 1 });
+      return;
+    }
+    if (ult && ult.parcialAberta) {
+      const fimEstimado = estimarComEntradas(entradas.slice().reverse().slice(0, 5), cliente, hset).proximaEntrega;
+      if (e.data <= fimEstimado) {
+        // normal chegou antes do estoque da(s) parcial(is) acabar: soma, mantendo a data da primeira parcial
+        ult.qtd += qtd;
+        ult.parcialAberta = false;
+        ult.mesclada = true;
+      } else {
+        // parcial acabou antes: o intervalo até a normal fica fora do cálculo
+        entradas.push({ data: e.data, qtd, semIntervaloAnterior: true });
+      }
+      return;
+    }
+    entradas.push({ data: e.data, qtd });
+  });
+
+  const recentes = entradas.slice().reverse().slice(0, 5); // últimas 5, mais recente primeiro
+  const { intervaloEstimado, proximaEntrega } = estimarComEntradas(recentes, cliente, hset);
   const diasAte = Math.round((parseDate(proximaEntrega) - parseDate(todayStr())) / 86400000);
 
   let status;
@@ -890,7 +953,20 @@ function calcPainelCliente(cliente) {
   else if (diasAte <= 2) status = 'Em breve';
   else status = 'No prazo';
 
-  return { ultimaEntrega, ultimaQtd: qtds[0], intervaloEstimado, proximaEntrega, diasAte, status };
+  // o que aparece como "última entrega" é a entrega real mais recente
+  const ultimaReal = asc[asc.length - 1];
+  const base = recentes[0];
+  let nota = '';
+  if (base.mesclada) nota = `Base da estimativa: ${base.qtd} un. desde ${fmtDateBR(base.data)} (parcial + entrega)`;
+  else if (base.parcialAberta) nota = (base.qtdParciais || 1) > 1
+    ? `Base da estimativa: ${base.qtd} un. desde ${fmtDateBR(base.data)} (${base.qtdParciais} entregas parciais)`
+    : 'Estimativa considera a entrega parcial como última entrega';
+
+  return {
+    ultimaEntrega: ultimaReal.data, ultimaQtd: Number(ultimaReal.quantidade) || 0,
+    ultimaParcial: entregaEhParcial(ultimaReal), nota,
+    intervaloEstimado, proximaEntrega, diasAte, status,
+  };
 }
 
 /* ---------------- Pagamentos pendentes ---------------- */
@@ -1289,13 +1365,14 @@ function renderPainel() {
         <div class="card-row">
           <div>
             <div class="card-title">${escapeHtml(c.nome)}</div>
-            <div class="card-sub">Última entrega: ${ultima}${r.ultimaQtd ? ' · ' + r.ultimaQtd + ' un.' : ''}</div>
+            <div class="card-sub">Última entrega: ${ultima}${r.ultimaQtd ? ' · ' + r.ultimaQtd + ' un.' : ''}${r.ultimaParcial ? ' (parcial)' : ''}</div>
           </div>
           <span class="badge ${badgeClass(r.status)}">${r.status}</span>
         </div>
         <div class="card-sub" style="margin-top:8px;font-size:13px;color:var(--ink);">
           Próxima entrega prevista: <strong>${proxima}</strong> ${diasTxt ? '(' + diasTxt + ')' : ''}
         </div>
+        ${r.nota ? `<div class="card-sub" style="margin-top:4px;">${escapeHtml(r.nota)}</div>` : ''}
       </div>`;
   }).join('');
 }
