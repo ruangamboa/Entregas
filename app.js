@@ -1377,6 +1377,12 @@ function renderPainel() {
   }).join('');
 }
 
+function openNovaEntregaDaLoja(clienteId) {
+  const cliente = DB.clientes.find(c => c.id === clienteId);
+  if (!cliente) return;
+  openEntregaForm(null, cliente.nome);
+}
+
 function openClienteDetalhe(clienteId) {
   const cliente = DB.clientes.find(c => c.id === clienteId);
   if (!cliente) return;
@@ -1389,8 +1395,8 @@ function openClienteDetalhe(clienteId) {
     : lista.map(e => {
         const valor = valorTotalEntrega(e);
         const status = entregaStatusPagamento(e);
-        const badgeCls = status === 'pago' ? 'green' : status === 'parcial' ? 'amber' : 'amber';
-        const badgeTxt = status === 'pago' ? 'Pago' : status === 'parcial' ? 'Parcial' : 'Pendente';
+        const badgeCls = status === 'sem_pagamento' ? 'grey' : status === 'pago' ? 'green' : 'amber';
+        const badgeTxt = status === 'sem_pagamento' ? 'Entrega parcial' : status === 'pago' ? 'Pago' : status === 'parcial' ? 'Parcial' : 'Pendente';
         return `
           <div class="card" onclick="closeModal(); abrirDetalheEntrega('${e.id}')" style="cursor:pointer;">
             <div class="card-row">
@@ -1408,6 +1414,7 @@ function openClienteDetalhe(clienteId) {
       <h2>${escapeHtml(cliente.nome)}</h2>
       <button class="close-x" onclick="closeModal()">✕</button>
     </div>
+    ${podeEditarEntregas() ? `<button class="btn primary block" style="margin-bottom:12px;" onclick="openNovaEntregaDaLoja('${cliente.id}')">➕ Nova entrega</button>` : ''}
     ${lista.length > 0 ? `<div class="hint" style="margin-bottom:12px;">${lista.length} entrega${lista.length > 1 ? 's' : ''} registrada${lista.length > 1 ? 's' : ''} · ${totalQtd} un. no total. Toque numa entrega para editar.</div>` : ''}
     ${linhasHtml}
   `;
@@ -1496,6 +1503,12 @@ function abrirDetalheEntrega(id) {
       detalheLinha('Observações do pagamento', e.obsPagamento ? escapeHtml(e.obsPagamento) : null);
   }
 
+  if (podeVerResumoEFinanceiro() && Array.isArray(e.gastos) && e.gastos.length > 0) {
+    const totalGastos = e.gastos.reduce((s, g) => s + (Number(g.valor) || 0), 0);
+    corpo += detalheLinha('Gastos da entrega', e.gastos.map(g => `${escapeHtml(g.categoria)}: ${fmtMoney(g.valor)}`).join('<br>')) +
+      detalheLinha('Total de gastos', fmtMoney(totalGastos));
+  }
+
   const html = `
     <div class="modal-header">
       <h2>${escapeHtml(e.cliente)}</h2>
@@ -1521,7 +1534,7 @@ function abrirDetalheLancamento(id) {
     return;
   }
   const corpo = detalheLinha('Nome', l.nome ? escapeHtml(l.nome) : null) +
-    detalheLinha('Tipo', l.tipoMov === 'entrada' ? 'Entrada' : 'Saída') +
+    detalheLinha('Tipo', (TIPO_MOV_LABEL[l.tipoMov] || 'Saída')) +
     detalheLinha('Categoria', escapeHtml(l.categoria)) +
     detalheLinha('Data', fmtDateBR(l.data)) +
     detalheLinha('Valor', fmtMoney(l.valor)) +
@@ -1541,14 +1554,14 @@ function abrirDetalheLancamento(id) {
   openModal(html);
 }
 
-function openEntregaForm(id) {
+function openEntregaForm(id, lojaPre) {
   if (!podeEditarEntregas()) { toast('Seu acesso é somente leitura.'); return; }
   const editando = !!id;
   const e = editando ? DB.entregas.find(x => x.id === id) : null;
   const tipo = editando ? e.tipo : TIPO_ATUAL;
   const ativos = clientesDoTipo(tipo).filter(c => c.ativo !== false);
   const options = ativos.map(c =>
-    `<option value="${escapeHtml(c.nome)}" ${e && e.cliente === c.nome ? 'selected' : ''}>${escapeHtml(c.nome)}</option>`
+    `<option value="${escapeHtml(c.nome)}" ${(e && e.cliente === c.nome) || (!e && lojaPre === c.nome) ? 'selected' : ''}>${escapeHtml(c.nome)}</option>`
   ).join('');
 
   if (ativos.length === 0) {
@@ -1557,15 +1570,16 @@ function openEntregaForm(id) {
   }
 
   if (tipo === 'comum') {
-    openEntregaFormComum(e, tipo, options);
+    openEntregaFormComum(e, tipo, options, lojaPre);
     return;
   }
+  const lojaInicial = (!editando && lojaPre && ativos.find(c => c.nome === lojaPre)) || ativos[0];
 
   const lojaPadrao = editando ? ativos.find(c => c.nome === e.cliente) : ativos[0];
   const valorInicial = editando
     ? (e.valorUnitario || (entregaEhParcial(e) && lojaPadrao ? (lojaPadrao.valorPadrao || '') : e.valorUnitario))
-    : (ativos[0] ? (ativos[0].valorPadrao || '') : '');
-  const qtdInicial = editando ? e.quantidade : (ativos[0] ? (ativos[0].quantidadePadrao || '') : '');
+    : (lojaInicial ? (lojaInicial.valorPadrao || '') : '');
+  const qtdInicial = editando ? e.quantidade : (lojaInicial ? (lojaInicial.quantidadePadrao || '') : '');
 
   const html = `
     <div class="modal-header">
@@ -1612,6 +1626,7 @@ function openEntregaForm(id) {
         <textarea id="f-obs-pagto" placeholder="Opcional">${e ? escapeHtml(e.obsPagamento || '') : ''}</textarea>
       </div>
     </div>
+    ${gastosEntregaBlocoHtml(e)}
     <div class="formbtns">
       <button class="btn ghost block" onclick="closeModal()">Cancelar</button>
       <button class="btn primary block" onclick="saveEntrega(${editando ? `'${id}'` : 'null'})">Salvar</button>
@@ -1628,6 +1643,113 @@ function iniciarAvisoParciais(tipo, ignorarId) {
   aviso.dataset.tipo = tipo;
   aviso.dataset.ignorarId = ignorarId || '';
   atualizarAvisoParciaisSomadas();
+}
+
+/* ---- Gastos associados à entrega (só quem acessa o financeiro vê) ---- */
+function categoriasGastoEntrega(gastoAtual) {
+  const nomes = DB.categoriasFinanceiras
+    .filter(c => c.tipo === 'despesa' && c.ativo !== false && c.naEntrega === true).map(c => c.nome);
+  // se o gasto já salvo usa uma categoria que saiu da lista, ela continua aparecendo nele
+  if (gastoAtual && gastoAtual.categoria && !nomes.includes(gastoAtual.categoria)) nomes.push(gastoAtual.categoria);
+  return nomes.sort((a, b) => a.localeCompare(b));
+}
+
+function gastoRowHtml(g) {
+  const opcoes = categoriasGastoEntrega(g).map(n =>
+    `<option value="${escapeHtml(n)}" ${g.categoria === n ? 'selected' : ''}>${escapeHtml(n)}</option>`).join('');
+  return `
+    <div class="card" style="padding:8px 10px;margin-bottom:8px;" data-gasto-row data-gasto-id="${g.id}">
+      <div style="display:flex;gap:8px;align-items:center;">
+        <select class="f-gasto-categoria" style="flex:1.2;min-width:0;">${opcoes}</select>
+        <div style="flex:1;min-width:0;">${moneyInputHtml('.f-gasto-valor', g.valor)}</div>
+        <button type="button" class="close-x" onclick="removerGastoEntregaRow(this)" aria-label="Remover gasto">✕</button>
+      </div>
+    </div>`;
+}
+
+function gastosEntregaBlocoHtml(e) {
+  if (!podeVerResumoEFinanceiro()) return '';
+  const gastos = e && Array.isArray(e.gastos) ? e.gastos : [];
+  return `
+    <div class="field" id="bloco-gastos-entrega">
+      <label>Gastos desta entrega</label>
+      <div id="gastos-entrega-container">${gastos.map(gastoRowHtml).join('')}</div>
+      <button type="button" class="btn ghost block" onclick="adicionarGastoEntregaRow()">➕ Adicionar gasto</button>
+      <div class="hint" style="margin-top:6px;">Entram no financeiro como saída, na data da entrega. As categorias que aparecem aqui são escolhidas em Financeiro → ⋯ → Gastos nas entregas.</div>
+    </div>`;
+}
+
+function adicionarGastoEntregaRow() {
+  const cats = categoriasGastoEntrega();
+  if (cats.length === 0) {
+    toast('Nenhuma categoria de gasto configurada. Vá em Financeiro → ⋯ → Gastos nas entregas.');
+    return;
+  }
+  const cont = document.getElementById('gastos-entrega-container');
+  cont.insertAdjacentHTML('beforeend', gastoRowHtml({ id: uid('g'), categoria: cats[0], valor: 0 }));
+  const campo = cont.lastElementChild && cont.lastElementChild.querySelector('.f-gasto-valor');
+  if (campo) campo.focus();
+}
+
+function removerGastoEntregaRow(btn) {
+  const row = btn.closest('[data-gasto-row]');
+  if (row) row.remove();
+}
+
+function coletarGastosDoForm() {
+  return Array.from(document.querySelectorAll('[data-gasto-row]')).map(row => ({
+    id: row.dataset.gastoId,
+    categoria: row.querySelector('.f-gasto-categoria').value,
+    valor: getMoneyInputCentsEl(row.querySelector('.f-gasto-valor')),
+  })).filter(g => g.categoria && g.valor > 0);
+}
+
+/* Configuração (Financeiro → ⋯): quais categorias de despesa aparecem no cadastro de entregas */
+function abrirConfigGastosEntrega() {
+  if (!podeGerenciar()) { toast('Só administradores e gerentes podem configurar isso.'); return; }
+  const despesas = DB.categoriasFinanceiras.filter(c => c.tipo === 'despesa' && c.ativo !== false)
+    .sort((a, b) => a.nome.localeCompare(b.nome));
+  const linha = (c) => `
+    <label class="card" style="display:flex;align-items:center;gap:10px;cursor:pointer;padding:10px 14px;margin-bottom:8px;">
+      <input type="checkbox" class="chk-gasto-entrega" value="${escapeHtml(c.id)}" ${c.naEntrega ? 'checked' : ''} style="width:18px;height:18px;">
+      <span>${escapeHtml(c.nome)}</span>
+    </label>`;
+  openModal(`
+    <div class="modal-header">
+      <h2>Gastos nas entregas</h2>
+      <button class="close-x" onclick="closeModal()">✕</button>
+    </div>
+    <div class="hint" style="margin-bottom:12px;">Marque as categorias de despesa que devem aparecer ao cadastrar uma entrega (ex.: Gasolina, Pedágio). As demais ficam escondidas para não poluir o formulário.</div>
+    ${despesas.map(linha).join('') || emptyState('🧾', 'Nenhuma categoria de despesa ainda', 'Crie uma abaixo.')}
+    <button type="button" class="btn ghost block" style="margin:6px 0 12px;" onclick="criarCategoriaGastoEntrega()">➕ Nova categoria de despesa</button>
+    <div class="formbtns">
+      <button class="btn ghost block" onclick="closeModal()">Cancelar</button>
+      <button class="btn primary block" onclick="salvarConfigGastosEntrega(true)">Salvar</button>
+    </div>
+  `);
+}
+
+function salvarConfigGastosEntrega(fechar) {
+  const marcadas = new Set(Array.from(document.querySelectorAll('.chk-gasto-entrega')).filter(c => c.checked).map(c => c.value));
+  DB.categoriasFinanceiras.forEach(c => {
+    if (c.tipo !== 'despesa' || c.ativo === false) return;
+    const novo = marcadas.has(c.id);
+    if ((c.naEntrega === true) !== novo) c.naEntrega = novo;
+  });
+  saveDB();
+  if (fechar) { closeModal(); refreshAll(); toast('Configuração salva.'); }
+}
+
+function criarCategoriaGastoEntrega() {
+  salvarConfigGastosEntrega(false); // não perde as marcações feitas até aqui
+  const nome = (prompt('Nome da nova categoria de despesa:') || '').trim();
+  if (nome) {
+    const existente = DB.categoriasFinanceiras.find(c => c.tipo === 'despesa' && c.nome === nome);
+    if (existente) { existente.ativo = true; existente.naEntrega = true; }
+    else DB.categoriasFinanceiras.push({ id: uid('cf'), tipo: 'despesa', nome, ativo: true, naEntrega: true });
+    saveDB();
+  }
+  abrirConfigGastosEntrega();
 }
 
 /* Caixa "entrega parcial" (compartilhada pelos dois formulários de entrega) */
@@ -1723,7 +1845,9 @@ function saveEntrega(id) {
     entregaSalva = { id: uid('e'), tipo: TIPO_ATUAL, cliente, data, quantidade, motorista, observacoes, valorUnitario, dataPagamento, obsPagamento, parcial, updatedAt: Date.now(), deletado: false };
     DB.entregas.push(entregaSalva);
   }
+  if (document.getElementById('gastos-entrega-container')) entregaSalva.gastos = coletarGastosDoForm();
   sincronizarLancamentoAutoEntrega(entregaSalva);
+  if (podeVerResumoEFinanceiro()) sincronizarGastosEntrega(entregaSalva);
   saveDB();
   closeModal();
   refreshAll();
@@ -1819,7 +1943,7 @@ function coletarParcelasDoForm() {
   }));
 }
 
-function openEntregaFormComum(e, tipo, options) {
+function openEntregaFormComum(e, tipo, options, lojaPre) {
   const editando = !!e;
   const periodicidadePadrao = Number(localStorage.getItem('picole_periodicidade_dias')) || 30;
   const parcelasIniciais = editando && Array.isArray(e.parcelas) && e.parcelas.length > 0
@@ -1876,6 +2000,7 @@ function openEntregaFormComum(e, tipo, options) {
     <div class="hint" style="margin-bottom:8px;">Gerar recria as parcelas abaixo (divide o valor e espaça os vencimentos pela periodicidade escolhida). Depois de gerar, você pode ajustar valor, vencimento e marcar cada parcela como paga individualmente.</div>
     <div id="parcelas-container">${parcelasIniciais.map((p, i) => parcelaRowHtml(p, i)).join('')}</div>
     </div>
+    ${gastosEntregaBlocoHtml(e)}
     <div class="formbtns" style="margin-top:10px;">
       <button class="btn ghost block" onclick="closeModal()">Cancelar</button>
       <button class="btn primary block" onclick="saveEntregaComum(${editando ? `'${e.id}'` : 'null'})">Salvar</button>
@@ -1884,6 +2009,7 @@ function openEntregaFormComum(e, tipo, options) {
   `;
   openModal(html);
   iniciarAvisoParciais(tipo, editando ? e.id : null);
+  if (!editando && lojaPre) atualizarPadroesComumAuto(); // loja já escolhida pelo painel: preenche quantidade e valor padrão
 }
 
 function saveEntregaComum(id) {
@@ -1918,7 +2044,9 @@ function saveEntregaComum(id) {
     entregaSalva = { id: uid('e'), tipo: 'comum', cliente, data, quantidade, motorista, observacoes, parcelas, parcial, updatedAt: Date.now(), deletado: false };
     DB.entregas.push(entregaSalva);
   }
+  if (document.getElementById('gastos-entrega-container')) entregaSalva.gastos = coletarGastosDoForm();
   sincronizarParcelasComumFinanceiro(entregaSalva);
+  if (podeVerResumoEFinanceiro()) sincronizarGastosEntrega(entregaSalva);
   saveDB();
   closeModal();
   refreshAll();
@@ -2755,11 +2883,34 @@ function lancamentosAtivos() {
   return DB.lancamentos.filter(l => !l.deletado);
 }
 
+/* Tipos de movimentação: entrada, saída e reembolso. O reembolso (de um gasto) NÃO conta como entrada:
+   ele abate o total de saídas (e a categoria de despesa em que foi lançado). */
+const TIPO_MOV_LABEL = { entrada: 'Entrada', saida: 'Saída', reembolso: 'Reembolso' };
+function valorLiquidoLanc(l) { // para somar dentro de uma categoria de saída: reembolso subtrai
+  const v = Number(l.valor) || 0;
+  return l.tipoMov === 'reembolso' ? -v : v;
+}
+function corLanc(l) { return l.tipoMov === 'saida' ? 'var(--red-ink)' : 'var(--teal-700)'; }
+function sinalLanc(l) { return l.tipoMov === 'saida' ? '−' : '+'; }
+function totaisFinanceiros(lista) {
+  const soma = (tipo) => lista.filter(l => l.tipoMov === tipo).reduce((s, l) => s + (Number(l.valor) || 0), 0);
+  const entradas = soma('entrada');
+  const saidasBrutas = soma('saida');
+  const reembolsos = soma('reembolso');
+  const saidas = saidasBrutas - reembolsos; // saídas já descontando reembolsos
+  return { entradas, saidasBrutas, reembolsos, saidas, resultado: entradas - saidas };
+}
+function kpiReembolsoHtml(t) {
+  return t.reembolsos > 0
+    ? `<div style="font-size:11px;color:var(--ink-soft);margin-top:4px;">já descontando ${fmtMoney(t.reembolsos)} de reembolsos</div>`
+    : '';
+}
+
 /* ---- sincronização automática: pagamentos de entregas -> lançamentos ---- */
 function sincronizarLancamentoAutoEntrega(entrega) {
   garantirCategoriasVenda();
   const nome = 'Venda ' + entrega.cliente;
-  const existente = DB.lancamentos.find(l => !l.deletado && l.origem && l.origem.entregaId === entrega.id && !l.origem.parcelaId);
+  const existente = DB.lancamentos.find(l => !l.deletado && l.origem && l.origem.entregaId === entrega.id && !l.origem.parcelaId && !l.origem.gastoId);
   if (entrega.dataPagamento) {
     const valor = valorTotalEntrega(entrega);
     if (existente) {
@@ -2813,6 +2964,36 @@ function sincronizarParcelasComumFinanceiro(entrega) {
   });
 }
 
+/* Gastos da entrega (ex.: gasolina, pedágio) viram lançamentos de saída automáticos, na data da entrega */
+function sincronizarGastosEntrega(entrega) {
+  const gastos = Array.isArray(entrega.gastos) ? entrega.gastos : [];
+  const idsAtuais = new Set(gastos.map(g => g.id));
+  const agora = Date.now();
+  DB.lancamentos.forEach(l => { // gastos removidos da entrega
+    if (!l.deletado && l.origem && l.origem.entregaId === entrega.id && l.origem.gastoId && !idsAtuais.has(l.origem.gastoId)) {
+      l.deletado = true; l.updatedAt = agora;
+    }
+  });
+  gastos.forEach(g => {
+    const valor = Number(g.valor) || 0;
+    const existente = DB.lancamentos.find(l => !l.deletado && l.origem && l.origem.entregaId === entrega.id && l.origem.gastoId === g.id);
+    if (valor <= 0 || !g.categoria) {
+      if (existente) { existente.deletado = true; existente.updatedAt = agora; }
+      return;
+    }
+    const campos = { tipoMov: 'saida', categoria: g.categoria, nome: 'Entrega ' + entrega.cliente, valor, data: entrega.data, observacoes: '' };
+    if (existente) {
+      Object.assign(existente, campos, { updatedAt: agora });
+    } else {
+      DB.lancamentos.push({
+        id: uid('lc'), ...campos, automatico: true,
+        origem: { entregaId: entrega.id, gastoId: g.id, tipoCliente: entrega.tipo },
+        criadoPor: AUTH_USER ? AUTH_USER.email : null, updatedAt: agora, deletado: false,
+      });
+    }
+  });
+}
+
 function removerLancamentosDaEntrega(entregaId) {
   DB.lancamentos.forEach(l => {
     if (!l.deletado && l.origem && l.origem.entregaId === entregaId) {
@@ -2835,6 +3016,7 @@ function renderCategoriasFinanceiras() {
         <div>
           <div class="card-title">${escapeHtml(c.nome)}</div>
           ${c.sistema ? '<div class="card-sub">Categoria automática (ligada aos pagamentos)</div>' : ''}
+          ${c.naEntrega && c.tipo === 'despesa' ? '<div class="card-sub">Aparece ao cadastrar entregas</div>' : ''}
         </div>
         <span class="badge ${c.ativo === false ? 'grey' : 'green'}">${c.ativo === false ? 'Inativa' : 'Ativa'}</span>
       </div>
@@ -2932,7 +3114,9 @@ function openLancamentoForm(id) {
       <select id="f-lanc-tipo" onchange="atualizarCategoriasLancamentoForm()">
         <option value="entrada" ${tipoMov === 'entrada' ? 'selected' : ''}>Entrada</option>
         <option value="saida" ${tipoMov === 'saida' ? 'selected' : ''}>Saída (gasto)</option>
+        <option value="reembolso" ${tipoMov === 'reembolso' ? 'selected' : ''}>Reembolso (de um gasto)</option>
       </select>
+      <div class="hint" id="f-lanc-tipo-hint"></div>
     </div>
     <div class="field">
       <label>Categoria</label>
@@ -2973,6 +3157,9 @@ const CATEGORIA_NOVA_SENTINEL = '__nova_categoria__';
 function atualizarCategoriasLancamentoForm(categoriaSelecionada) {
   const tipoMov = document.getElementById('f-lanc-tipo').value;
   const el = document.getElementById('f-lanc-categoria');
+  const dicaTipo = document.getElementById('f-lanc-tipo-hint');
+  if (dicaTipo) dicaTipo.textContent = tipoMov === 'reembolso'
+    ? 'Escolha a categoria do gasto que foi reembolsado. Não conta como entrada: abate o total de saídas.' : '';
   const categorias = categoriasFinanceirasDoTipo(tipoMov);
   const opcoes = categorias.map(c =>
     `<option value="${escapeHtml(c.nome)}" ${categoriaSelecionada === c.nome ? 'selected' : ''}>${escapeHtml(c.nome)}</option>`
@@ -3044,7 +3231,7 @@ function saveLancamento(id) {
 
 function deleteLancamento(id) {
   const l = DB.lancamentos.find(x => x.id === id);
-  if (l && l.automatico) { toast('Esse lançamento é automático e não pode ser excluído aqui. Desmarque o pagamento na entrega de origem.'); return; }
+  if (l && l.automatico) { toast('Esse lançamento é automático e não pode ser excluído aqui. Altere a entrega de origem (pagamento ou gastos).'); return; }
   if (!confirm('Excluir este lançamento?')) return;
   l.deletado = true;
   l.updatedAt = Date.now();
@@ -3058,8 +3245,9 @@ function deleteLancamento(id) {
 function renderFinLancamentos() {
   const el = document.getElementById('fin-lancamentos-list');
   const lista = lancamentosAtivos().slice().sort((a, b) => (a.data < b.data ? 1 : a.data > b.data ? -1 : (b.updatedAt || 0) - (a.updatedAt || 0))).slice(0, 60);
-  const totalEntradas = lancamentosAtivos().filter(l => l.tipoMov === 'entrada').reduce((s, l) => s + l.valor, 0);
-  const totalSaidas = lancamentosAtivos().filter(l => l.tipoMov === 'saida').reduce((s, l) => s + l.valor, 0);
+  const tot = totaisFinanceiros(lancamentosAtivos());
+  const totalEntradas = tot.entradas;
+  const totalSaidas = tot.saidas;
 
   const kpis = `
     <div class="row2" style="margin-bottom:14px;">
@@ -3069,7 +3257,7 @@ function renderFinLancamentos() {
       </div>
       <div class="kpi">
         <div class="label">Total de saídas</div>
-        <div class="value" style="color:var(--red-ink);">${fmtMoney(totalSaidas)}</div>
+        <div class="value" style="color:var(--red-ink);">${fmtMoney(totalSaidas)}</div>${kpiReembolsoHtml(tot)}
       </div>
     </div>`;
 
@@ -3083,10 +3271,10 @@ function renderFinLancamentos() {
       <div class="card-row">
         <div>
           <div class="card-title">${l.nome ? escapeHtml(l.nome) : escapeHtml(l.categoria)}</div>
-          <div class="card-sub">${l.nome ? escapeHtml(l.categoria) + ' · ' : ''}${fmtDateBR(l.data)}${l.automatico ? ' · automático' : ''}</div>
+          <div class="card-sub">${l.tipoMov === 'reembolso' ? 'Reembolso · ' : ''}${l.nome ? escapeHtml(l.categoria) + ' · ' : ''}${fmtDateBR(l.data)}${l.automatico ? ' · automático' : ''}</div>
         </div>
-        <div class="card-title" style="color:${l.tipoMov === 'entrada' ? 'var(--teal-700)' : 'var(--red-ink)'};">
-          ${l.tipoMov === 'entrada' ? '+' : '−'} ${fmtMoney(l.valor)}
+        <div class="card-title" style="color:${corLanc(l)};">
+          ${sinalLanc(l)} ${fmtMoney(l.valor)}
         </div>
       </div>
     </div>
@@ -3200,9 +3388,10 @@ function renderFinRelatorioResultado() {
     l.data >= ini && l.data <= fim && (!FIN_RELATORIO_CATEGORIAS || FIN_RELATORIO_CATEGORIAS.has(l.categoria))
   );
   const entradas = doPeriodo.filter(l => l.tipoMov === 'entrada');
-  const saidas = doPeriodo.filter(l => l.tipoMov === 'saida');
-  const totalEntradas = entradas.reduce((s, l) => s + l.valor, 0);
-  const totalSaidas = saidas.reduce((s, l) => s + l.valor, 0);
+  const saidas = doPeriodo.filter(l => l.tipoMov === 'saida' || l.tipoMov === 'reembolso'); // reembolsos abatem as saídas
+  const tot = totaisFinanceiros(doPeriodo);
+  const totalEntradas = tot.entradas;
+  const totalSaidas = tot.saidas;
   const resultado = totalEntradas - totalSaidas;
 
   const kpis = `
@@ -3213,7 +3402,7 @@ function renderFinRelatorioResultado() {
       </div>
       <div class="kpi">
         <div class="label">Saídas</div>
-        <div class="value" style="color:var(--red-ink);">${fmtMoney(totalSaidas)}</div>
+        <div class="value" style="color:var(--red-ink);">${fmtMoney(totalSaidas)}</div>${kpiReembolsoHtml(tot)}
       </div>
     </div>
     <div class="kpi" style="margin-bottom:14px;background:linear-gradient(135deg,${resultado >= 0 ? '#0E7C7B,#0A4F4E' : '#E5502F,#9A3324'});">
@@ -3232,10 +3421,10 @@ function renderFinRelatorioResultado() {
         <div class="card-row">
           <div>
             <div class="card-title">${l.nome ? escapeHtml(l.nome) : escapeHtml(l.categoria)}</div>
-            <div class="card-sub">${l.nome ? escapeHtml(l.categoria) + ' · ' : ''}${fmtDateBR(l.data)}${l.automatico ? ' · automático' : ''}${l.observacoes ? ' · ' + escapeHtml(l.observacoes) : ''}</div>
+            <div class="card-sub">${l.tipoMov === 'reembolso' ? 'Reembolso · ' : ''}${l.nome ? escapeHtml(l.categoria) + ' · ' : ''}${fmtDateBR(l.data)}${l.automatico ? ' · automático' : ''}${l.observacoes ? ' · ' + escapeHtml(l.observacoes) : ''}</div>
           </div>
-          <div class="card-title" style="color:${l.tipoMov === 'entrada' ? 'var(--teal-700)' : 'var(--red-ink)'};">
-            ${l.tipoMov === 'entrada' ? '+' : '−'} ${fmtMoney(l.valor)}
+          <div class="card-title" style="color:${corLanc(l)};">
+            ${sinalLanc(l)} ${fmtMoney(l.valor)}
           </div>
         </div>
       </div>`).join('');
@@ -3243,7 +3432,7 @@ function renderFinRelatorioResultado() {
   } else {
     const agrupar = (lista) => {
       const mapa = new Map();
-      lista.forEach(l => mapa.set(l.categoria, (mapa.get(l.categoria) || 0) + l.valor));
+      lista.forEach(l => mapa.set(l.categoria, (mapa.get(l.categoria) || 0) + valorLiquidoLanc(l)));
       return Array.from(mapa.entries()).sort((a, b) => b[1] - a[1]);
     };
     const gruposEntrada = agrupar(entradas);
@@ -3266,16 +3455,16 @@ function renderFinRelatorioResultado() {
 /* ---- Detalhe de uma categoria (lista de lançamentos, clicável para editar) ---- */
 function abrirDetalheCategoriaLancamentos(categoria, lista) {
   const ordenada = lista.slice().sort((a, b) => (a.data < b.data ? 1 : a.data > b.data ? -1 : 0));
-  const total = ordenada.reduce((s, l) => s + l.valor, 0);
+  const total = ordenada.reduce((s, l) => s + valorLiquidoLanc(l), 0);
 
   const linha = (l) => `
       <div class="card" onclick="closeModal(); abrirDetalheLancamento('${l.id}')" style="cursor:pointer;">
         <div class="card-row">
           <div>
             <div class="card-title">${l.nome ? escapeHtml(l.nome) : escapeHtml(l.categoria)}</div>
-            <div class="card-sub">${fmtDateBR(l.data)}${l.automatico ? ' · automático' : ''}</div>
+            <div class="card-sub">${l.tipoMov === 'reembolso' ? 'Reembolso · ' : ''}${fmtDateBR(l.data)}${l.automatico ? ' · automático' : ''}</div>
           </div>
-          <div class="card-title" style="color:${l.tipoMov === 'entrada' ? 'var(--teal-700)' : 'var(--red-ink)'};">${fmtMoney(l.valor)}</div>
+          <div class="card-title" style="color:${corLanc(l)};">${fmtMoney(l.valor)}</div>
         </div>
       </div>`;
 
@@ -3325,14 +3514,15 @@ function renderFinResumoMensal() {
 
   const doMes = lancamentosAtivos().filter(l => l.data.slice(0, 7) === FIN_RESUMO_MES);
   const entradas = doMes.filter(l => l.tipoMov === 'entrada');
-  const saidas = doMes.filter(l => l.tipoMov === 'saida');
-  const totalEntradas = entradas.reduce((s, l) => s + l.valor, 0);
-  const totalSaidas = saidas.reduce((s, l) => s + l.valor, 0);
+  const saidas = doMes.filter(l => l.tipoMov === 'saida' || l.tipoMov === 'reembolso'); // reembolsos abatem as saídas
+  const tot = totaisFinanceiros(doMes);
+  const totalEntradas = tot.entradas;
+  const totalSaidas = tot.saidas;
   const resultado = totalEntradas - totalSaidas;
 
   const agrupar = (lista) => {
     const mapa = new Map();
-    lista.forEach(l => mapa.set(l.categoria, (mapa.get(l.categoria) || 0) + l.valor));
+    lista.forEach(l => mapa.set(l.categoria, (mapa.get(l.categoria) || 0) + valorLiquidoLanc(l)));
     return Array.from(mapa.entries()).sort((a, b) => b[1] - a[1]);
   };
   const linhaGrupo = (nome, valor, cor) => `
@@ -3351,7 +3541,7 @@ function renderFinResumoMensal() {
       </div>
       <div class="kpi">
         <div class="label">Saídas</div>
-        <div class="value" style="color:var(--red-ink);">${fmtMoney(totalSaidas)}</div>
+        <div class="value" style="color:var(--red-ink);">${fmtMoney(totalSaidas)}</div>${kpiReembolsoHtml(tot)}
       </div>
     </div>
     <div class="kpi" style="margin-bottom:14px;background:linear-gradient(135deg,${resultado >= 0 ? '#0E7C7B,#0A4F4E' : '#E5502F,#9A3324'});">
@@ -3775,6 +3965,8 @@ function importarWorkbook(wb) {
         parcial: ['sim', 's', 'true', '1', 'x'].includes(String(r['Entrega Parcial'] || '').trim().toLowerCase()),
         updatedAt: Date.now(), deletado: false,
       };
+      const antiga = entregaAntigaPorId.get(id);
+      if (antiga && Array.isArray(antiga.gastos)) base.gastos = antiga.gastos; // gastos não vão na planilha: mantém os já cadastrados
       if (base.parcial) {
         // entrega parcial: sem valor, sem pagamento, sem parcelas
         novo.entregas.push({ ...base, valorUnitario: 0, dataPagamento: null, obsPagamento: '', ...(tipo === 'comum' ? { parcelas: [] } : {}) });
@@ -3818,9 +4010,10 @@ function importarWorkbook(wb) {
       const tipo = String(r['Tipo'] || '').trim().toLowerCase() === 'despesa' ? 'despesa' : 'entrada';
       const ativoRaw = String(r['Ativa'] || '').trim().toLowerCase();
       const ativo = !['não', 'nao', 'false', 'inativa'].includes(ativoRaw);
+      const naEntrega = tipo === 'despesa' && String(r['Gasto em Entregas'] || '').trim().toLowerCase() === 'sim';
       const existente = DB.categoriasFinanceiras.find(c => c.nome === nome && c.tipo === tipo);
-      if (existente) existente.ativo = ativo;
-      else DB.categoriasFinanceiras.push({ id: uid('cf'), tipo, nome, ativo });
+      if (existente) { existente.ativo = ativo; if (naEntrega) existente.naEntrega = true; }
+      else DB.categoriasFinanceiras.push({ id: uid('cf'), tipo, nome, ativo, ...(naEntrega ? { naEntrega: true } : {}) });
     });
   }
 
@@ -3838,7 +4031,7 @@ function importarWorkbook(wb) {
       const valor = reaisToCents(r['Valor']);
       if (!dataKey || !categoria || valor <= 0) return;
       const tipoRaw = String(r['Tipo'] || '').trim().toLowerCase();
-      const tipoMov = (tipoRaw === 'saída' || tipoRaw === 'saida') ? 'saida' : 'entrada';
+      const tipoMov = (tipoRaw === 'saída' || tipoRaw === 'saida') ? 'saida' : tipoRaw === 'reembolso' ? 'reembolso' : 'entrada';
       const id = String(r['ID'] || '').trim() || uid('lc');
       porId.set(id, {
         id, tipoMov, categoria, nome: String(r['Nome'] || '').trim() || null, data: dataKey, valor,
@@ -3951,12 +4144,13 @@ async function exportarPlanilha() {
     'Nome': c.nome,
     'Automática': c.sistema ? 'Sim' : 'Não',
     'Ativa': c.ativo === false ? 'Não' : 'Sim',
+    'Gasto em Entregas': c.naEntrega ? 'Sim' : '',
   }));
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(categoriasRows), 'Categorias Financeiras');
 
   const lancamentosRows = lancamentosAtivos().slice().sort((a, b) => a.data.localeCompare(b.data)).map(l => ({
     'ID': l.id,
-    'Tipo': l.tipoMov === 'entrada' ? 'Entrada' : 'Saída',
+    'Tipo': (TIPO_MOV_LABEL[l.tipoMov] || 'Saída'),
     'Categoria': l.categoria,
     'Nome': l.nome || '',
     'Data': fmtDateBR(l.data),
